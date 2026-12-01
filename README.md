@@ -11,7 +11,6 @@ Rikki 的工作流与 Skills 集合，用于辅助编码任务中的需求确认
 | [ask](.claude/skills/ask/SKILL.md) | 集中确认需要用户决定的选项，减少执行中的反复询问。 |
 | [audited-incremental-delivery](.claude/skills/audited-incremental-delivery/SKILL.md) | 将复杂任务拆成可验证的增量，配合独立审计、worktree 隔离和上下文恢复。 |
 | [binary-reverse-analysis](.claude/skills/binary-reverse-analysis/SKILL.md) | 二进制逆向、调用约定分析、模式搜索、补丁和跨架构核对。 |
-| [clear-explain](.claude/skills/clear-explain/SKILL.md) | 用户需要解释时，用具体动作说明设计、调用关系和事件流转。 |
 | [core-spec](.claude/skills/core-spec/SKILL.md) | 编写和审计核心规格，通过嵌入式 Haskell 模型及配套工具核对语义。 |
 | [knowledge](.claude/skills/knowledge/SKILL.md) | 维护目标项目的 `CONTEXT/` 与 `docs/adr/`，记录状态、历史和决策依据。 |
 | [nLsyntax](.claude/skills/nLsyntax/SKILL.md) | 让说明更直白，保留标准技术术语和原有技术含义。 |
@@ -27,6 +26,7 @@ Rikki 的工作流与 Skills 集合，用于辅助编码任务中的需求确认
 | [/commit-message](.claude/commands/commit-message.md) | 分析暂存区，生成中文 Conventional Commits 消息；检测可用密钥并询问是否 GPG 签名。 |
 | [/commit-tag](.claude/commands/commit-tag.md) | 汇总发布变更，创建 CalVer 与短提交哈希组成的附注标签。 |
 | [/core-spec-upgrade](.claude/commands/core-spec-upgrade.md) | 盘点目标项目的核心规格及工具差异，逐份升级并验证。 |
+| [/report](.claude/commands/report.md) | 用一屏以内的精炼汇报帮用户快速建立图景，或讲清代码现状与方案变化。 |
 
 提交命令默认只处理暂存区内容，不自动暂存其他文件。实现、提交和推送分别遵循用户授权。
 
