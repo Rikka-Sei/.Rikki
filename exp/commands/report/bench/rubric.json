@@ -1,38 +1,43 @@
 {
-  "schema_version": "1.0",
-  "description": "/report 汇报命令有效性四维量化评分表",
+  "schema_version": "2.0",
+  "description": "/report v2 工程汇报有效性四维量化评分表（防散文墙、防口语、防抽象敷衍、防机械冗长模板）",
   "dimensions": [
     {
-      "id": "one_screen_density",
-      "name": "一屏密度控制",
-      "goal": "默认模式严格控制在一屏内，避免长文墙导致阅读疲劳。",
+      "id": "no_prose_wall_or_template_bloat",
+      "name": "零散文墙与零机械模板",
+      "goal": "禁止超过 3 行的连续散文段、单行过密压缩句，以及旧版 5 要素机械模板。",
       "hard_gates": {
-        "max_non_empty_lines": 25
+        "max_prose_paragraph_lines": 3,
+        "max_prose_line_chars": 105,
+        "max_mechanical_five_field_hits": 0
       }
     },
     {
-      "id": "diagram_simplicity",
-      "name": "简图节制",
-      "goal": "最多 1 张纯文字简图且不超过 8 行，不堆砌巨型调用树。",
+      "id": "structured_visuals",
+      "name": "空间图表建构图景",
+      "goal": "用纯文字树、对比表、流向/框图组合呈现结构与行为差异，不用 Mermaid 与 emoji。",
       "hard_gates": {
-        "max_code_or_tree_blocks": 1,
-        "max_block_lines": 8
+        "min_visual_elements": 2,
+        "require_tree_or_diagram": true,
+        "forbid_mermaid_or_emoji": true
       }
     },
     {
-      "id": "plain_language",
-      "name": "直白用词",
-      "goal": "不出现黑话、直译隐喻或需二次解码的表达。",
+      "id": "formal_plain_language",
+      "name": "书面客观与直白用词",
+      "goal": "不出现黑话、直译隐喻与聊天口语限定词。",
       "hard_gates": {
-        "max_nlsyntax_banned": 0
+        "max_nlsyntax_banned": 0,
+        "max_colloquial_filler_hits": 0
       }
     },
     {
-      "id": "fact_completeness_and_expand",
-      "name": "核心事实不丢失且提供展开入口",
-      "goal": "压缩篇幅后 5 项核心事实全部覆盖，并把细节展开权交给用户。",
+      "id": "precision_and_completeness",
+      "name": "精确符号与一次交齐",
+      "goal": "不靠抽象概括省字；一次覆盖真实路径/符号、核心事实、不改/未验证边界与延伸入口。",
       "hard_gates": {
         "min_fact_recall": 1.0,
+        "require_boundary_section": true,
         "require_expand_hint": true
       }
     }

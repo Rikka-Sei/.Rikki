@@ -1,0 +1,13 @@
+{
+  "id": "03-report-v2",
+  "label": "新版 /report v2（多图表精确地图 + 一次交齐四块）",
+  "mode": "omp",
+  "workspace_mode": "readonly",
+  "tools": ["read", "grep", "glob"],
+  "system_prompt_append_files": [
+    ".claude/commands/report.md",
+    ".claude/skills/nLsyntax/SKILL.md"
+  ],
+  "skills": [],
+  "notes": "按信息形态选用左对齐目录树/对比表/ASCII 流向图，零散文墙、零口语限定词、一次交齐修改面/不改边界/行为差异/验证状态"
+}

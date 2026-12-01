@@ -1,0 +1,241 @@
+{
+  "schema_version": "1.0",
+  "experiment": "commands/report",
+  "run_id": "2026-12-01-v2-eval",
+  "runner": "antigravity-research-subagent",
+  "summary": {
+    "total_cases": 6,
+    "passed_cases": 0
+  },
+  "results": [
+    {
+      "task_id": "A-exp-status",
+      "candidate_id": "02-report-v1",
+      "raw_file": "raw/A-exp-status__02-report-v1.md",
+      "gates_passed": false,
+      "metrics": {
+        "total_lines": 23,
+        "non_empty_lines": 19,
+        "chars": 997,
+        "code_or_tree_blocks": 1,
+        "table_count": 0,
+        "visual_elements": 1,
+        "has_tree_or_diagram": true,
+        "uses_mermaid": false,
+        "uses_emoji": false,
+        "max_prose_paragraph_lines": 1,
+        "max_prose_line_chars": 102,
+        "nlsyntax_banned": 0,
+        "nlsyntax_caution": 0,
+        "colloquial_filler_hits": 0,
+        "mechanical_five_field_hits": 0,
+        "facts_hit": 5,
+        "facts_total": 5,
+        "facts_detail": {
+          "purpose_compare": true,
+          "four_dims": true,
+          "what_ready": true,
+          "what_not_done": true,
+          "decisions_needed": true
+        },
+        "has_boundary": true,
+        "has_expand_hint": true
+      },
+      "failed_gates": [
+        "visual_elements=1<2"
+      ]
+    },
+    {
+      "task_id": "A-exp-status",
+      "candidate_id": "03-report-v2",
+      "raw_file": "raw/A-exp-status__03-report-v2.md",
+      "gates_passed": false,
+      "metrics": {
+        "total_lines": 105,
+        "non_empty_lines": 84,
+        "chars": 6279,
+        "code_or_tree_blocks": 3,
+        "table_count": 3,
+        "visual_elements": 6,
+        "has_tree_or_diagram": true,
+        "uses_mermaid": false,
+        "uses_emoji": false,
+        "max_prose_paragraph_lines": 1,
+        "max_prose_line_chars": 226,
+        "nlsyntax_banned": 0,
+        "nlsyntax_caution": 0,
+        "colloquial_filler_hits": 0,
+        "mechanical_five_field_hits": 0,
+        "facts_hit": 5,
+        "facts_total": 5,
+        "facts_detail": {
+          "purpose_compare": true,
+          "four_dims": true,
+          "what_ready": true,
+          "what_not_done": true,
+          "decisions_needed": true
+        },
+        "has_boundary": true,
+        "has_expand_hint": true
+      },
+      "failed_gates": [
+        "max_prose_line_chars=226>105"
+      ]
+    },
+    {
+      "task_id": "B-philata-mechanics",
+      "candidate_id": "02-report-v1",
+      "raw_file": "raw/B-philata-mechanics__02-report-v1.md",
+      "gates_passed": false,
+      "metrics": {
+        "total_lines": 24,
+        "non_empty_lines": 19,
+        "chars": 1570,
+        "code_or_tree_blocks": 1,
+        "table_count": 0,
+        "visual_elements": 1,
+        "has_tree_or_diagram": true,
+        "uses_mermaid": false,
+        "uses_emoji": false,
+        "max_prose_paragraph_lines": 1,
+        "max_prose_line_chars": 183,
+        "nlsyntax_banned": 0,
+        "nlsyntax_caution": 0,
+        "colloquial_filler_hits": 0,
+        "mechanical_five_field_hits": 0,
+        "facts_hit": 5,
+        "facts_total": 5,
+        "facts_detail": {
+          "restore_entry": true,
+          "two_phase_commit": true,
+          "partial_failure": true,
+          "public_entry": true,
+          "status_codes": true
+        },
+        "has_boundary": true,
+        "has_expand_hint": true
+      },
+      "failed_gates": [
+        "max_prose_line_chars=183>105",
+        "visual_elements=1<2"
+      ]
+    },
+    {
+      "task_id": "B-philata-mechanics",
+      "candidate_id": "03-report-v2",
+      "raw_file": "raw/B-philata-mechanics__03-report-v2.md",
+      "gates_passed": false,
+      "metrics": {
+        "total_lines": 124,
+        "non_empty_lines": 100,
+        "chars": 6385,
+        "code_or_tree_blocks": 4,
+        "table_count": 2,
+        "visual_elements": 6,
+        "has_tree_or_diagram": true,
+        "uses_mermaid": false,
+        "uses_emoji": false,
+        "max_prose_paragraph_lines": 1,
+        "max_prose_line_chars": 203,
+        "nlsyntax_banned": 0,
+        "nlsyntax_caution": 0,
+        "colloquial_filler_hits": 0,
+        "mechanical_five_field_hits": 0,
+        "facts_hit": 5,
+        "facts_total": 5,
+        "facts_detail": {
+          "restore_entry": true,
+          "two_phase_commit": true,
+          "partial_failure": true,
+          "public_entry": true,
+          "status_codes": true
+        },
+        "has_boundary": true,
+        "has_expand_hint": true
+      },
+      "failed_gates": [
+        "max_prose_line_chars=203>105"
+      ]
+    },
+    {
+      "task_id": "C-philata-diff",
+      "candidate_id": "02-report-v1",
+      "raw_file": "raw/C-philata-diff__02-report-v1.md",
+      "gates_passed": false,
+      "metrics": {
+        "total_lines": 22,
+        "non_empty_lines": 18,
+        "chars": 1560,
+        "code_or_tree_blocks": 0,
+        "table_count": 0,
+        "visual_elements": 0,
+        "has_tree_or_diagram": false,
+        "uses_mermaid": false,
+        "uses_emoji": false,
+        "max_prose_paragraph_lines": 7,
+        "max_prose_line_chars": 223,
+        "nlsyntax_banned": 0,
+        "nlsyntax_caution": 0,
+        "colloquial_filler_hits": 0,
+        "mechanical_five_field_hits": 0,
+        "facts_hit": 4,
+        "facts_total": 6,
+        "facts_detail": {
+          "stamp_symbols": false,
+          "tag_share_symbols": true,
+          "admin_routes": true,
+          "share_form_behavior": true,
+          "untouched_boundary": true,
+          "verification_boundary": false
+        },
+        "has_boundary": true,
+        "has_expand_hint": true
+      },
+      "failed_gates": [
+        "prose_paragraph_lines=7>3",
+        "max_prose_line_chars=223>105",
+        "visual_elements=0<2",
+        "missing_tree_or_diagram",
+        "facts_missed=stamp_symbols,verification_boundary"
+      ]
+    },
+    {
+      "task_id": "C-philata-diff",
+      "candidate_id": "03-report-v2",
+      "raw_file": "raw/C-philata-diff__03-report-v2.md",
+      "gates_passed": false,
+      "metrics": {
+        "total_lines": 150,
+        "non_empty_lines": 134,
+        "chars": 8486,
+        "code_or_tree_blocks": 3,
+        "table_count": 2,
+        "visual_elements": 5,
+        "has_tree_or_diagram": true,
+        "uses_mermaid": false,
+        "uses_emoji": false,
+        "max_prose_paragraph_lines": 1,
+        "max_prose_line_chars": 157,
+        "nlsyntax_banned": 0,
+        "nlsyntax_caution": 0,
+        "colloquial_filler_hits": 0,
+        "mechanical_five_field_hits": 0,
+        "facts_hit": 6,
+        "facts_total": 6,
+        "facts_detail": {
+          "stamp_symbols": true,
+          "tag_share_symbols": true,
+          "admin_routes": true,
+          "share_form_behavior": true,
+          "untouched_boundary": true,
+          "verification_boundary": true
+        },
+        "has_boundary": true,
+        "has_expand_hint": true
+      },
+      "failed_gates": [
+        "max_prose_line_chars=157>105"
+      ]
+    }
+  ]
+}
