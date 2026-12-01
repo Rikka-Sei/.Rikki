@@ -1,0 +1,40 @@
+{
+  "schema_version": "1.0",
+  "description": "/report 汇报命令有效性四维量化评分表",
+  "dimensions": [
+    {
+      "id": "one_screen_density",
+      "name": "一屏密度控制",
+      "goal": "默认模式严格控制在一屏内，避免长文墙导致阅读疲劳。",
+      "hard_gates": {
+        "max_non_empty_lines": 25
+      }
+    },
+    {
+      "id": "diagram_simplicity",
+      "name": "简图节制",
+      "goal": "最多 1 张纯文字简图且不超过 8 行，不堆砌巨型调用树。",
+      "hard_gates": {
+        "max_code_or_tree_blocks": 1,
+        "max_block_lines": 8
+      }
+    },
+    {
+      "id": "plain_language",
+      "name": "直白用词",
+      "goal": "不出现黑话、直译隐喻或需二次解码的表达。",
+      "hard_gates": {
+        "max_nlsyntax_banned": 0
+      }
+    },
+    {
+      "id": "fact_completeness_and_expand",
+      "name": "核心事实不丢失且提供展开入口",
+      "goal": "压缩篇幅后 5 项核心事实全部覆盖，并把细节展开权交给用户。",
+      "hard_gates": {
+        "min_fact_recall": 1.0,
+        "require_expand_hint": true
+      }
+    }
+  ]
+}

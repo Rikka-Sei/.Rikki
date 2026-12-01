@@ -1,0 +1,12 @@
+{
+  "id": "01-old-clear-explain",
+  "label": "旧版 clear-explain 技能",
+  "mode": "omp",
+  "workspace_mode": "readonly",
+  "tools": ["read", "grep", "glob"],
+  "system_prompt_append_files": [
+    "exp/commands/report/candidates/01-old-clear-explain.prompt.md"
+  ],
+  "skills": [],
+  "notes": "复现已移除的旧版 clear-explain 规则"
+}

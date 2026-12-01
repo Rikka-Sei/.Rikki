@@ -1,0 +1,13 @@
+{
+  "id": "02-report-v1",
+  "label": "新版 /report 命令（默认一屏模式）",
+  "mode": "omp",
+  "workspace_mode": "readonly",
+  "tools": ["read", "grep", "glob"],
+  "system_prompt_append_files": [
+    ".claude/commands/report.md",
+    ".claude/skills/nLsyntax/SKILL.md"
+  ],
+  "skills": [],
+  "notes": "加载新版 /report 命令与 nLsyntax 词表约束"
+}
