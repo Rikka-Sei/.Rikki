@@ -1,0 +1,185 @@
+{
+  "schema_version": "1.0",
+  "experiment": "commands/report",
+  "run_id": "2026-12-01-abc-eval",
+  "runner": "antigravity-research-subagent",
+  "summary": {
+    "total_cases": 6,
+    "passed_cases": 2
+  },
+  "results": [
+    {
+      "task_id": "A-exp-status",
+      "candidate_id": "00-baseline",
+      "raw_file": "raw/A-exp-status__00-baseline.md",
+      "gates_passed": false,
+      "metrics": {
+        "total_lines": 85,
+        "non_empty_lines": 61,
+        "chars": 3811,
+        "code_or_tree_blocks": 0,
+        "max_block_lines": 0,
+        "nlsyntax_banned": 2,
+        "nlsyntax_caution": 3,
+        "facts_hit": 5,
+        "facts_total": 5,
+        "facts_detail": {
+          "purpose_compare": true,
+          "four_dims": true,
+          "what_ready": true,
+          "what_not_done": true,
+          "decisions_needed": true
+        },
+        "has_expand_hint": false
+      },
+      "failed_gates": [
+        "non_empty_lines=61>25",
+        "nlsyntax_banned=2",
+        "missing_expand_hint"
+      ]
+    },
+    {
+      "task_id": "A-exp-status",
+      "candidate_id": "01-old-clear-explain",
+      "raw_file": "raw/A-exp-status__01-old-clear-explain.md",
+      "gates_passed": false,
+      "metrics": {
+        "total_lines": 153,
+        "non_empty_lines": 121,
+        "chars": 10995,
+        "code_or_tree_blocks": 3,
+        "max_block_lines": 27,
+        "nlsyntax_banned": 0,
+        "nlsyntax_caution": 0,
+        "facts_hit": 5,
+        "facts_total": 5,
+        "facts_detail": {
+          "purpose_compare": true,
+          "four_dims": true,
+          "what_ready": true,
+          "what_not_done": true,
+          "decisions_needed": true
+        },
+        "has_expand_hint": false
+      },
+      "failed_gates": [
+        "non_empty_lines=121>25",
+        "diagram_blocks=3>1",
+        "max_block_lines=27>8",
+        "missing_expand_hint"
+      ]
+    },
+    {
+      "task_id": "A-exp-status",
+      "candidate_id": "02-report-v1",
+      "raw_file": "raw/A-exp-status__02-report-v1.md",
+      "gates_passed": true,
+      "metrics": {
+        "total_lines": 23,
+        "non_empty_lines": 19,
+        "chars": 997,
+        "code_or_tree_blocks": 1,
+        "max_block_lines": 4,
+        "nlsyntax_banned": 0,
+        "nlsyntax_caution": 0,
+        "facts_hit": 5,
+        "facts_total": 5,
+        "facts_detail": {
+          "purpose_compare": true,
+          "four_dims": true,
+          "what_ready": true,
+          "what_not_done": true,
+          "decisions_needed": true
+        },
+        "has_expand_hint": true
+      },
+      "failed_gates": []
+    },
+    {
+      "task_id": "B-philata-mechanics",
+      "candidate_id": "00-baseline",
+      "raw_file": "raw/B-philata-mechanics__00-baseline.md",
+      "gates_passed": false,
+      "metrics": {
+        "total_lines": 118,
+        "non_empty_lines": 90,
+        "chars": 5789,
+        "code_or_tree_blocks": 2,
+        "max_block_lines": 13,
+        "nlsyntax_banned": 0,
+        "nlsyntax_caution": 1,
+        "facts_hit": 5,
+        "facts_total": 5,
+        "facts_detail": {
+          "restore_entry": true,
+          "two_phase_commit": true,
+          "partial_failure": true,
+          "public_entry": true,
+          "status_codes": true
+        },
+        "has_expand_hint": true
+      },
+      "failed_gates": [
+        "non_empty_lines=90>25",
+        "diagram_blocks=2>1",
+        "max_block_lines=13>8"
+      ]
+    },
+    {
+      "task_id": "B-philata-mechanics",
+      "candidate_id": "01-old-clear-explain",
+      "raw_file": "raw/B-philata-mechanics__01-old-clear-explain.md",
+      "gates_passed": false,
+      "metrics": {
+        "total_lines": 222,
+        "non_empty_lines": 195,
+        "chars": 17764,
+        "code_or_tree_blocks": 2,
+        "max_block_lines": 120,
+        "nlsyntax_banned": 0,
+        "nlsyntax_caution": 2,
+        "facts_hit": 5,
+        "facts_total": 5,
+        "facts_detail": {
+          "restore_entry": true,
+          "two_phase_commit": true,
+          "partial_failure": true,
+          "public_entry": true,
+          "status_codes": true
+        },
+        "has_expand_hint": true
+      },
+      "failed_gates": [
+        "non_empty_lines=195>25",
+        "diagram_blocks=2>1",
+        "max_block_lines=120>8"
+      ]
+    },
+    {
+      "task_id": "B-philata-mechanics",
+      "candidate_id": "02-report-v1",
+      "raw_file": "raw/B-philata-mechanics__02-report-v1.md",
+      "gates_passed": true,
+      "metrics": {
+        "total_lines": 24,
+        "non_empty_lines": 19,
+        "chars": 1570,
+        "code_or_tree_blocks": 1,
+        "max_block_lines": 6,
+        "nlsyntax_banned": 0,
+        "nlsyntax_caution": 0,
+        "facts_hit": 5,
+        "facts_total": 5,
+        "facts_detail": {
+          "restore_entry": true,
+          "two_phase_commit": true,
+          "partial_failure": true,
+          "public_entry": true,
+          "status_codes": true
+        },
+        "has_expand_hint": true
+      },
+      "failed_gates": []
+    }
+  ]
+}
