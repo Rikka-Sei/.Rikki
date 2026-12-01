@@ -61,7 +61,7 @@ def validate_meta(data: object, expected_category: str, expected_name: str) -> l
         errors.append(f"meta.json name={data['name']!r} 与目录 {expected_name!r} 不一致")
     if not isinstance(data["target"], str):
         errors.append("meta.json target 必须是字符串")
-    if data["status"] not in ALLOWED_STATUSES:
+    if not isinstance(data["status"], str) or data["status"] not in ALLOWED_STATUSES:
         errors.append(f"meta.json status={data['status']!r} 不在允许列表 {sorted(ALLOWED_STATUSES)} 内")
     if not isinstance(data["created"], str) or not DATE_RE.match(data["created"]):
         errors.append(f"meta.json created={data['created']!r} 须为 YYYY-MM-DD")
@@ -90,11 +90,11 @@ def validate_candidate(data: object, expected_stem: str) -> list[str]:
     if data.get("id") != expected_stem:
         errors.append(f"candidates/{expected_stem}.json id={data.get('id')!r} 与文件名不一致")
     mode = data.get("mode")
-    if mode not in ALLOWED_CANDIDATE_MODES:
+    if not isinstance(mode, str) or mode not in ALLOWED_CANDIDATE_MODES:
         errors.append(f"candidates/{expected_stem}.json mode={mode!r} 须为 omp 或 manual")
     if mode == "omp":
         ws = data.get("workspace_mode", "readonly")
-        if ws not in ALLOWED_WORKSPACE_MODES:
+        if not isinstance(ws, str) or ws not in ALLOWED_WORKSPACE_MODES:
             errors.append(f"candidates/{expected_stem}.json workspace_mode={ws!r} 非法")
         tools = data.get("tools", [])
         if not isinstance(tools, list) or not all(isinstance(t, str) and t for t in tools):
@@ -121,8 +121,9 @@ def validate_scores(data: object) -> list[str]:
         errors.append("scores.json summary 必须是对象")
     else:
         for k in ("total_cases", "passed_cases"):
-            if not isinstance(data["summary"].get(k), int):
-                errors.append(f"scores.json summary.{k} 必须是整数")
+            v = data["summary"].get(k)
+            if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                errors.append(f"scores.json summary.{k} 必须是非负整数")
     if not isinstance(data["results"], list):
         errors.append("scores.json results 必须是数组")
     else:

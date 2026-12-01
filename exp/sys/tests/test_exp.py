@@ -106,6 +106,57 @@ class TestExpSystem(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_schema_handles_unhashable_fields_and_invalid_score_counts(self) -> None:
+        meta_errs = schema.validate_meta(
+            {
+                "schema_version": "1.0",
+                "category": "commands",
+                "name": "demo",
+                "target": ".claude/commands/demo.md",
+                "status": ["active"],
+                "created": "2026-12-01",
+            },
+            "commands",
+            "demo",
+        )
+        self.assertTrue(any("status" in e for e in meta_errs))
+
+        cand_mode_errs = schema.validate_candidate(
+            {"id": "00-base", "label": "base", "mode": ["omp"]},
+            "00-base",
+        )
+        self.assertTrue(any("mode" in e for e in cand_mode_errs))
+
+        cand_ws_errs = schema.validate_candidate(
+            {
+                "id": "00-base",
+                "label": "base",
+                "mode": "omp",
+                "workspace_mode": {"kind": "readonly"},
+            },
+            "00-base",
+        )
+        self.assertTrue(any("workspace_mode" in e for e in cand_ws_errs))
+
+        score_bool_errs = schema.validate_scores(
+            {
+                "schema_version": "1.0",
+                "experiment": "commands/demo",
+                "run_id": "r1",
+                "runner": "test",
+                "summary": {"total_cases": True, "passed_cases": -1},
+                "results": [],
+            }
+        )
+        self.assertTrue(any("total_cases" in e for e in score_bool_errs))
+        self.assertTrue(any("passed_cases" in e for e in score_bool_errs))
+
+    def test_new_rejects_invalid_created_date(self) -> None:
+        with self.assertRaises(ValueError):
+            exp_cli.create_experiment(self.exp_root, "skills", "bad-date", created="2026/12/01")
+        with self.assertRaises(ValueError):
+            exp_cli.create_experiment(self.exp_root, "skills", "bad-date-2", created="not-a-date")
+
 
 if __name__ == "__main__":
     unittest.main()

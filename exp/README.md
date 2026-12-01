@@ -58,3 +58,4 @@ make -C exp score EXP=<cat/name> RUN=<run-id>                               # �
 | 实验路径 | 目标对象 | 状态 | 说明 |
 |---|---|---|---|
 | `exp/skills/core-spec/` | `.claude/skills/core-spec/SKILL.md` | `active` | 前沿规格形式四维对比（T1–T3 调优题，T4 留出盲测占位） |
+| `exp/commands/report/` | `.claude/commands/report.md` | `active` | `/report` 三路盲测（无规则基线 vs 旧版 `clear-explain` vs 新版 `/report`） |

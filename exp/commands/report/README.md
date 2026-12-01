@@ -7,6 +7,7 @@
 ## 实验设计
 
 - **冻结题面**：`bench/tasks/A-exp-status.md`（进展与方案汇报）与 `bench/tasks/B-philata-mechanics.md`（真实 C 代码机制说明），题面不暴露评分规则。
+- **复跑前提**：通过 `omp` 复跑题 B 时，工作区中须存在本地未跟踪的 `trys/philata/` 目录。
 - **独立评分**：`bench/scorer.py` 按 `bench/rubric.json` 自动检查行数、简图约束、`nLsyntax` 词表、5 项核心事实召回与展开提示，支持 `--self-test` 自检。
 - **复现命令**：
   ```bash

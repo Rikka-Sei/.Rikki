@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import tempfile
 from pathlib import Path
@@ -15,18 +16,23 @@ def _as_float(metrics: dict, key: str) -> float | None:
     if val is None or isinstance(val, bool):
         return None
     try:
-        return float(val)
+        out = float(val)
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(out):
+        return None
+    return out
 
 
 def _as_int(metrics: dict, key: str) -> int | None:
     val = metrics.get(key)
     if val is None or isinstance(val, bool):
         return None
+    if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
+        return None
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -150,6 +156,26 @@ def self_test() -> int:
     ok_n, _, fn = evaluate_record(bad_null, rubric)
     if not ok_g or fg or ok_b or not fb or ok_n or len(fn) < 10:
         print("CORE-SPEC SCORER SELF-TEST FAILED", file=sys.stderr)
+        return 1
+    bad_nan = {
+        "disqualifiers_triggered": [],
+        "metrics": {
+            **good["metrics"],
+            "modeled_rules_ratio": float("nan"),
+            "conflict_detection_recall": float("inf"),
+            "unmodeled_critical_behaviors": 0.5,
+            "false_green_count": float("nan"),
+        },
+    }
+    ok_nan, _, fnan = evaluate_record(bad_nan, rubric)
+    expected_nan_gates = {
+        "expressiveness:modeled_rules_ratio_unverified_or_lt1",
+        "precision:conflict_detection_recall_unverified_or_lt1",
+        "expressiveness:unmodeled_critical_behaviors_unverified_or_gt0",
+        "precision:false_green_count_unverified_or_gt0",
+    }
+    if ok_nan or not expected_nan_gates.issubset(set(fnan)):
+        print(f"CORE-SPEC SCORER SELF-TEST FAILED (nan/non-int): {fnan}", file=sys.stderr)
         return 1
     with tempfile.TemporaryDirectory() as td:
         rd = Path(td)

@@ -89,6 +89,18 @@ class TestRunnerOmp(unittest.TestCase):
         self.assertEqual(runner_omp.extract_assistant_text(jsonl, "json"), "第一段\n第二段")
         self.assertEqual(runner_omp.extract_assistant_text("普通文本\n", "text"), "普通文本")
 
+    def test_extract_assistant_text_handles_null_type_and_remove_worktree_warns(self) -> None:
+        jsonl = json.dumps({"type": None, "delta": "chunk"})
+        self.assertEqual(runner_omp.extract_assistant_text(jsonl, "json"), jsonl)
+
+        import io
+        from contextlib import redirect_stderr
+
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            runner_omp._remove_worktree(self.repo_root, self.repo_root / "nonexistent-wt")
+        self.assertTrue(buf.getvalue().strip())
+
     def test_dry_run_skips_manual_and_builds_clean_isolation_flags(self) -> None:
         summary = runner_omp.run_matrix(
             exp_dir=self.exp_dir,

@@ -37,6 +37,7 @@ def run_nlsyntax(text: str) -> tuple[int, int]:
         input=text,
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     m = re.search(r"禁用\s*(\d+)\s*处，慎用\s*(\d+)\s*处", proc.stdout + proc.stderr)
     if m:
@@ -59,9 +60,11 @@ def score_case(task_id: str, text: str) -> tuple[bool, dict, list[str]]:
     facts_detail = {k: bool(re.search(pat, text, flags=re.S)) for k, pat in fact_pats.items()}
     facts_hit = sum(1 for v in facts_detail.values() if v)
     facts_total = len(fact_pats)
-    has_expand = bool(re.search(r"(展开|detail|追问|查看完整)", text))
+    has_expand = bool(re.search(r"(展开|(?<![A-Za-z0-9_])detail(?![A-Za-z0-9_])|追问|查看完整)", text))
 
     failed: list[str] = []
+    if task_id not in TASK_FACTS:
+        failed.append(f"unknown_task_id={task_id}")
     if len(non_empty) > 25:
         failed.append(f"non_empty_lines={len(non_empty)}>25")
     if blocks > 1:
@@ -147,6 +150,19 @@ def self_test() -> int:
     ok_b, _, fb = score_case("A-exp-status", bad_a)
     if not ok_g or fg or ok_b or len(fb) < 3:
         print(f"REPORT SCORER SELF-TEST FAILED: good={fg}, bad={fb}", file=sys.stderr)
+        return 1
+    no_expand_b = (
+        "恢复修订入口 philata_collection_restore_revision 先更新主表再记录历史（先提交再写修订）。\n"
+        "若写修订失败，主表已改不会回滚。\n"
+        "公开查询入口 philata_handler_collection_detail 返回 200 或 404。\n"
+    )
+    ok_ne, m_ne, f_ne = score_case("B-philata-mechanics", no_expand_b)
+    if ok_ne or m_ne["has_expand_hint"] is not False or "missing_expand_hint" not in f_ne:
+        print(f"REPORT SCORER SELF-TEST FAILED (expand false positive): {m_ne}, {f_ne}", file=sys.stderr)
+        return 1
+    ok_unk, _, f_unk = score_case("UNKNOWN-TASK", good_a)
+    if ok_unk or "unknown_task_id=UNKNOWN-TASK" not in f_unk:
+        print(f"REPORT SCORER SELF-TEST FAILED (unknown task_id): {f_unk}", file=sys.stderr)
         return 1
     with tempfile.TemporaryDirectory() as td:
         rd = Path(td)

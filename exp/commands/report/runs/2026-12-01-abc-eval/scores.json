@@ -117,12 +117,13 @@
           "public_entry": true,
           "status_codes": true
         },
-        "has_expand_hint": true
+        "has_expand_hint": false
       },
       "failed_gates": [
         "non_empty_lines=90>25",
         "diagram_blocks=2>1",
-        "max_block_lines=13>8"
+        "max_block_lines=13>8",
+        "missing_expand_hint"
       ]
     },
     {
@@ -147,12 +148,13 @@
           "public_entry": true,
           "status_codes": true
         },
-        "has_expand_hint": true
+        "has_expand_hint": false
       },
       "failed_gates": [
         "non_empty_lines=195>25",
         "diagram_blocks=2>1",
-        "max_block_lines=120>8"
+        "max_block_lines=120>8",
+        "missing_expand_hint"
       ]
     },
     {

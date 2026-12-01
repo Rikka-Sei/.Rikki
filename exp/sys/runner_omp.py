@@ -94,7 +94,11 @@ def extract_assistant_text(stdout: str, output_mode: str) -> str:
             txt = _extract_content_text(msg.get("content"))
             if txt:
                 assistant_turns.append(txt)
-        elif isinstance(evt.get("delta"), str) and evt.get("type", "").endswith("text_delta"):
+        elif (
+            isinstance(evt.get("delta"), str)
+            and isinstance(evt.get("type"), str)
+            and evt["type"].endswith("text_delta")
+        ):
             deltas.append(evt["delta"])
         elif isinstance(evt.get("result"), str):
             assistant_turns.append(evt["result"])
@@ -169,11 +173,14 @@ def _create_worktree(repo_root: Path, wt_path: Path) -> None:
 
 
 def _remove_worktree(repo_root: Path, wt_path: Path) -> None:
-    subprocess.run(
+    proc = subprocess.run(
         ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(wt_path)],
         capture_output=True,
         text=True,
     )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit={proc.returncode}"
+        print(f"WARNING: 清理临时 worktree 失败 ({wt_path}): {detail}", file=sys.stderr)
 
 
 def run_matrix(

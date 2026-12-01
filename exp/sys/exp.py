@@ -43,7 +43,9 @@ def create_experiment(
         raise FileNotFoundError(f"找不到模板目录: {tpl_root}")
 
     resolved_target = target if target else _default_target(category, name)
-    resolved_date = created or dt.date.today().isoformat()
+    resolved_date = created if created is not None else dt.date.today().isoformat()
+    if not isinstance(resolved_date, str) or not schema.DATE_RE.match(resolved_date):
+        raise ValueError(f"创建日期须为 YYYY-MM-DD，实际收到: {resolved_date!r}")
     replacements = {
         "{{CATEGORY}}": category,
         "{{NAME}}": name,
