@@ -1,5 +1,6 @@
 .direnv/
 .tmp/
+exp/**/.work/
 
 # Python 字节码
 __pycache__/

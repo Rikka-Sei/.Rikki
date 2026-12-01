@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0",
+  "description": "{{CATEGORY}}/{{NAME}} 量化评分表",
+  "dimensions": [
+    {
+      "id": "basic_non_empty",
+      "name": "基础有效输出",
+      "goal": "产出非空且超过最小长度的有效回答。",
+      "hard_gates": {
+        "min_non_empty_lines": 1
+      }
+    }
+  ]
+}
