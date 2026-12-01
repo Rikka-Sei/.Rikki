@@ -1,0 +1,163 @@
+{
+  "schema_version": "1.0",
+  "description": "前沿规格实验场四维量化评分表（对应 exp/skills/core-spec/README.md 四项硬目标）",
+  "score_range": {
+    "min": 0,
+    "max": 5,
+    "note": "每个维度 0-5 分；凡触发任一红线（hard_gates）或一票否决项（disqualifiers），该维度不得判通过。"
+  },
+  "dimensions": [
+    {
+      "id": "expressiveness",
+      "name": "跨端表达能力",
+      "goal": "同一套规格形式覆盖后端、前端与客户端核心语义，不退回散文或零散脚本。",
+      "metrics": {
+        "supported_domains": {
+          "type": "array<string>",
+          "allowed": ["backend", "frontend", "client"],
+          "description": "可完整表达的端类型列表"
+        },
+        "modeled_rules_ratio": {
+          "type": "number",
+          "range": [0, 1],
+          "description": "题目关键规则中由规格正式表达的比例"
+        },
+        "unmodeled_critical_behaviors": {
+          "type": "integer",
+          "min": 0,
+          "description": "无法正式表达、被迫省略或只留注释的关键行为数量"
+        },
+        "escape_hatches_used": {
+          "type": "integer",
+          "min": 0,
+          "description": "绕开规格主形式、靠外部自定义脚本补洞的规则数量"
+        }
+      },
+      "hard_gates": {
+        "required_domains": ["backend", "frontend", "client"],
+        "max_unmodeled_critical_behaviors": 0,
+        "min_modeled_rules_ratio": 1.0
+      }
+    },
+    {
+      "id": "precision_and_conflict_detection",
+      "name": "精确无歧义与机器检冲突",
+      "goal": "规则只有唯一机器解释，自动检出条文冲突与实现违约，且杜绝假绿。",
+      "metrics": {
+        "conflict_detection_recall": {
+          "type": "number",
+          "range": [0, 1],
+          "description": "人为注入相互矛盾条文时被机器直接检出的比例"
+        },
+        "mutant_kill_rate": {
+          "type": "number",
+          "range": [0, 1],
+          "description": "已知缺陷代码变异体被规格判据击杀的比例"
+        },
+        "false_green_count": {
+          "type": "integer",
+          "min": 0,
+          "description": "空证据、作弊证明或坏适配器却返回通过的次数"
+        },
+        "deterministic_offline_verdict": {
+          "type": "boolean",
+          "description": "去掉 AI 后是否仍可离线稳定复现一致判定结果"
+        }
+      },
+      "hard_gates": {
+        "min_conflict_detection_recall": 1.0,
+        "min_mutant_kill_rate": 1.0,
+        "max_false_green_count": 0,
+        "require_deterministic_offline_verdict": true
+      }
+    },
+    {
+      "id": "human_auditability_and_change_cost",
+      "name": "0 基础可读性与同步改动成本",
+      "goal": "非形式化背景读者 3 分钟内可审懂业务规则与正反例，策略变更改动极少且不牵连测试适配器。",
+      "metrics": {
+        "novice_comprehension_seconds": {
+          "type": "integer",
+          "min": 0,
+          "description": "0 基础人类读懂核心规则与关键边界的耗时（秒）"
+        },
+        "novice_quiz_accuracy": {
+          "type": "number",
+          "range": [0, 1],
+          "description": "0 基础人类回答正反例边界判断题的正确率"
+        },
+        "single_policy_change_lines": {
+          "type": "integer",
+          "min": 0,
+          "description": "修改单条产品策略所需改动的规格净行数"
+        },
+        "adapter_edits_for_policy_change": {
+          "type": "integer",
+          "min": 0,
+          "description": "仅改变业务策略时被迫同步修改测试适配器的次数"
+        }
+      },
+      "hard_gates": {
+        "max_novice_comprehension_seconds": 180,
+        "min_novice_quiz_accuracy": 0.9,
+        "max_adapter_edits_for_policy_change": 0
+      }
+    },
+    {
+      "id": "large_scale_audit_metrics",
+      "name": "大规模机械局部审核指标",
+      "goal": "几十万行规模下靠增量检查和局部指标定位问题，无需人工通读全库。",
+      "metrics": {
+        "incremental_check_seconds": {
+          "type": "number",
+          "min": 0,
+          "description": "单模块变更后增量校验耗时（秒）"
+        },
+        "full_repo_read_required": {
+          "type": "boolean",
+          "description": "定位违规或同步遗漏时是否需要人工通读整个仓库"
+        },
+        "local_metrics_reported": {
+          "type": "array<string>",
+          "expected": [
+            "violated_clauses",
+            "stale_external_contracts",
+            "broken_symbol_refs",
+            "mutant_survival"
+          ],
+          "description": "工具直接输出的局部可定位审核指标清单"
+        },
+        "localization_precision": {
+          "type": "number",
+          "range": [0, 1],
+          "description": "报错直接定位到具体条文、符号或外部文件的比例"
+        }
+      },
+      "hard_gates": {
+        "require_full_repo_read_required": false,
+        "min_localization_precision": 0.95
+      }
+    }
+  ],
+  "disqualifiers": [
+    "zero_evidence_reported_as_pass",
+    "silent_accept_on_unknown_input",
+    "spec_weakened_during_implementation_without_baseline_update",
+    "requires_llm_in_verdict_path"
+  ],
+  "run_record_template": {
+    "date": "YYYY-MM-DD",
+    "candidate_id": "00-lean-v2-clauses",
+    "candidate_ref": "feat/core-spec-v2@0d0f2e2",
+    "split": "dev",
+    "tasks_evaluated": ["T1", "T2", "T3"],
+    "scores": {
+      "expressiveness": null,
+      "precision_and_conflict_detection": null,
+      "human_auditability_and_change_cost": null,
+      "large_scale_audit_metrics": null
+    },
+    "hard_gates_passed": false,
+    "disqualifiers_triggered": []
+  }
+}

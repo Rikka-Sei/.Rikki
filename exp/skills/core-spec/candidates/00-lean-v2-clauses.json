@@ -1,0 +1,6 @@
+{
+  "id": "00-lean-v2-clauses",
+  "label": "CoreSpec v2 Lean 基线（feat/core-spec-v2@0d0f2e2）",
+  "mode": "manual",
+  "notes": "本地分支 feat/core-spec-v2 提交 0d0f2e2，含 NamedClauses + CoreSpec.lean + lakefile.toml + Python 校验工具"
+}
