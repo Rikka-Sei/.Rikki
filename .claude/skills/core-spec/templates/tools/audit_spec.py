@@ -27,6 +27,12 @@ DEFAULT_MANIFEST = "audit_manifest.json"
 
 _ID_BOUNDARY_L = r"(?<![A-Za-z0-9_])"
 _ID_BOUNDARY_R = r"(?![A-Za-z0-9_])"
+_SCOPE_SECTION = re.compile(
+    r"^### 1\.\d+[ \t]+(目标|非目标)(?:[ \t]*[（(][^\n]*[）)])?[ \t]*\n"
+    r"(.*?)(?=^#{1,3}[ \t]|\Z)", re.MULTILINE | re.DOTALL,
+)
+_GOAL_ID = re.compile(_ID_BOUNDARY_L + r"GOAL-\d+" + _ID_BOUNDARY_R)
+_SCOPE_ITEM = re.compile(r"-[ \t]+(?!(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$))\S.*")
 
 
 def _count_errors(count: object) -> list[str]:
@@ -198,7 +204,7 @@ def _validate_manifest(manifest: dict) -> list[str]:
 
 
 def _mask_fenced_blocks(text: str) -> str:
-    """把 CommonMark 代码围栏内容替换为等长空格，避免术语检查误扫代码。"""
+    """把 CommonMark 围栏替换为等长空格，保留换行和正文偏移。"""
     out: list[str] = []
     in_fence = False
     marker = ""
@@ -211,19 +217,17 @@ def _mask_fenced_blocks(text: str) -> str:
                 in_fence = False
                 marker = ""
                 opener_len = 0
-            out.append(" " * len(line))
-            continue
-        opener = re.match(r"^ {0,3}(`+|~+)(.*)$", line)
-        is_fence = bool(opener) and len(opener.group(1)) >= 3
-        if is_fence and opener.group(1)[0] == "`" and "`" in opener.group(2):
-            is_fence = False
-        if is_fence:
+        else:
+            opener = re.match(r"^ {0,3}(`+|~+)(.*)$", line)
+            if (not opener or len(opener.group(1)) < 3
+                    or (opener.group(1)[0] == "`" and "`" in opener.group(2))):
+                out.append(line)
+                continue
             in_fence = True
             marker = opener.group(1)[0]
             opener_len = len(opener.group(1))
-            out.append(" " * len(line))
-        else:
-            out.append(line)
+        end = len(line.rstrip("\r\n"))
+        out.append(" " * end + line[end:])
     return "".join(out)
 
 
@@ -270,6 +274,29 @@ def _check_state_diagrams(raw_text: str) -> list[str]:
         label_block = r"^```" + label + ":" + re.escape(name) + r"[ \t]*\n.*?^```[ \t]*$"
         if not re.search(label_block, raw_text, re.DOTALL | re.MULTILINE):
             errors.append(f"{kind}:{name} 没有同名 {label} 块")
+    return errors
+
+
+def _check_scope_format(raw: str, masked: str) -> list[str]:
+    """检查目标和非目标小节是否存在、每行一项且没有 GOAL 编号。"""
+    errors = []
+    seen = set()
+    for section in _SCOPE_SECTION.finditer(masked):
+        title = section[1]
+        seen.add(title)
+        if _GOAL_ID.search(section[2]):
+            errors.append(f"{title}不得使用 GOAL 编号。")
+
+        # 代码围栏不是条目，不能因标记被掩码而漏检。
+        lines = (line for line in raw[section.start(2):section.end(2)].splitlines()
+                 if line.strip())
+        first = next(lines, None)
+        if first is None or not _SCOPE_ITEM.fullmatch(first) or any(
+                not _SCOPE_ITEM.fullmatch(line) for line in lines):
+            errors.append(f"{title}必须每行一个以 `- ` 开头的项目，不得续行或嵌套。")
+    for title in ("目标", "非目标"):
+        if title not in seen:
+            errors.append(f"缺少小节: {title}")
     return errors
 
 
@@ -607,11 +634,15 @@ def run_audit(manifest_path: str | pathlib.Path) -> tuple[list[str], list[str]]:
 
     errors.extend(_check_state_diagrams(raw_text))
     masked = _mask_fenced_blocks(raw_text)
+    errors.extend(_check_scope_format(raw_text, masked))
     spans, headings = _section_spans(masked)
 
     view = re.search(r"^### 1\.0 设计图景[^\S\n]*\n(.*?)(?=^#{1,3} |\Z)",
                      masked, re.MULTILINE | re.DOTALL)
-    if not view or not view.group(1).strip():
+    if not view or not any(
+        line.strip() and not re.match(r"[ \t]*(?:`{3,}|~{3,})", line)
+        for line in raw_text[view.start(1):view.end(1)].splitlines()
+    ):
         errors.append("缺少设计图景正文: ### 1.0 设计图景")
 
     required_sections = manifest.get("required_sections", [])

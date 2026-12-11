@@ -77,10 +77,6 @@ class OracleUnreachableTest(unittest.TestCase):
             )
             self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
 
-            snapshot = subprocess.run([str(exe), "snapshot"], capture_output=True, text=True, encoding="utf-8")
-            self.assertIn("EvAllowed", snapshot.stdout)
-            self.assertNotIn("TRANS Ready|EvForbidden", snapshot.stdout)
-
             rendered = subprocess.run([str(exe), "render"], capture_output=True, text=True, encoding="utf-8")
             self.assertIn("允许", rendered.stdout)
             self.assertNotIn("禁止", rendered.stdout)

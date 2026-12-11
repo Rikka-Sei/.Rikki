@@ -206,6 +206,7 @@ marks m = case mPhase m of
   PStuck -> [DStuck]
 
 invariants :: Model -> [(PropName, Bool)]
+invariants _ | fixtureMode == 12 = []
 invariants m =
   [ (PWaitPositive, waitOk)
   , (PRefWhenHeld, refOk)
@@ -403,6 +404,7 @@ VARIANTS = {
     "witnessok": (9, None, None),
     "witnessempty": (10, None, None),
     "invfail-ref": (11, None, None),
+    "noinvariants": (12, None, None),
 }
 
 # For each declared property, a registered variant must violate it; normal mode
@@ -1038,18 +1040,13 @@ class GraphTests(OracleDriverTestBase):
                                  msg="UNVERIFIED 归迹线门，graph 不得自判。输出：\n" + out)
 
     def test_graph_deferral_count_is_unconditional(self):
-        """`WITNESS DEFERRED <n>` 无条件输出且 n 可为 0；
-        n=0 不得置非绿（退 0 + strict pass），n>0 才退 3 + strict=no。
-        且 n 必须与 snapshot 的 `WITNESS <prop>|…` 行数一致（同一事实源，供交叉核对）。"""
+        """n=0 和 n>0 都报告见证条数，只有 n>0 才退 3 并标为非 strict。"""
         proc = self.run_driver("graph")
         out = self.out(proc)
         self.assertEqual(proc.returncode, 0, msg="n=0 时 graph 仍须退 0。输出：\n" + out)
         self.assertRegex(out, r"(?m)^WITNESS DEFERRED 0$",
                          msg="n=0 也必须无条件输出该行（不得省略）。输出：\n" + out)
         self.assertRegex(out, STRICT_YES, msg="n=0 仍是 strict pass。输出：\n" + out)
-        snap = self.out(self.run_driver("snapshot"))
-        self.assertEqual([l for l in snap.splitlines() if l.startswith("WITNESS ")], [],
-                         msg="n=0 时 snapshot 不得有 WITNESS 行。输出：\n" + snap)
 
         proc = self.run_driver("graph", variant="witnessgap")
         out = self.out(proc)
@@ -1057,9 +1054,6 @@ class GraphTests(OracleDriverTestBase):
         self.assertRegex(out, r"(?m)^WITNESS DEFERRED 1$",
                          msg="n=1 须如实计数。输出：\n" + out)
         self.assertRegex(out, STRICT_NO, msg="n>0 置 strict=no。输出：\n" + out)
-        snap = self.out(self.run_driver("snapshot", variant="witnessgap"))
-        self.assertEqual(len([l for l in snap.splitlines() if l.startswith("WITNESS ")]), 1,
-                         msg="snapshot 的 WITNESS 行数须与 n 一致。输出：\n" + snap)
 
     def test_graph_rejects_degenerate_bound(self):
         """退化 bound（maxModels < 1 / maxDepth < 0）必须 FAIL，不得静默 strict pass（常规回归）。"""
@@ -1091,6 +1085,12 @@ class GraphTests(OracleDriverTestBase):
         self.assertNotEqual(proc.returncode, 0, msg="不变式失败必须非零退出。输出：\n" + out)
         self.assertRegex(out, r"FAIL\s+invariant", msg="须报不变式反例。输出：\n" + out)
         self.assertIn("PWaitPositive", out, msg="须指出违例 PropName。输出：\n" + out)
+
+    def test_graph_rejects_missing_invariants(self):
+        proc = self.run_driver("graph", variant="noinvariants")
+        out = self.out(proc)
+        self.assertEqual(proc.returncode, 2, out)
+        self.assertIn("FAIL invariants-missing", out)
 
     def test_obligation_counterexample(self):
         proc = self.run_driver("graph", variant="obligfail")
@@ -1135,17 +1135,9 @@ class GraphTests(OracleDriverTestBase):
 
 
 # ---------------------------------------------------------------------------
-# §2.3 / §9：snapshot 与 render（视图门，非判定证据）
+# §2.3 / §9：生成图（视图门，非判定证据）
 # ---------------------------------------------------------------------------
-class SnapshotRenderTests(OracleDriverTestBase):
-    def test_snapshot_reports_invariants(self):
-        proc = self.run_driver("snapshot")
-        out = self.out(proc)
-        self.assertEqual(proc.returncode, 0, msg="snapshot 应退出 0。输出：\n" + out)
-        self.assertTrue(out.strip(), msg="snapshot 不得为空。")
-        self.assertIn("PWaitPositive", out, msg="snapshot 须含不变式结果。输出：\n" + out)
-        self.assertIn("PRefWhenHeld", out, msg="snapshot 须含全部不变式。输出：\n" + out)
-
+class RenderTests(OracleDriverTestBase):
     def test_render_uses_labels(self):
         proc = self.run_driver("render")
         out = self.out(proc)
@@ -1160,48 +1152,6 @@ class SnapshotRenderTests(OracleDriverTestBase):
         out = self.out(proc)
         self.assertNotEqual(proc.returncode, 0, msg="标签缺失时 render 必须非零退出。输出：\n" + out)
         self.assertTrue(out.strip(), msg="标签缺失须给出诊断。输出：\n" + out)
-
-    def test_snapshot_full_state_differs_on_flag(self):
-        """快照必须给出完整构型：同 phase、仅 mFlag 不同的两个可达构型必须是不同行。"""
-        proc = self.run_driver("snapshot")
-        out = self.out(proc)
-        self.assertEqual(proc.returncode, 0, msg="snapshot 应退出 0。输出：\n" + out)
-        plain = model(phase="PHold", refs=("1",), last=100)
-        flagged = model(phase="PHold", refs=("1",), last=100, flag=True)
-        self.assertIn(plain, out, msg="快照须含完整构型（逐字段 show Model）。输出：\n" + out)
-        self.assertIn(flagged, out, msg="仅 mFlag 不同的同 phase 构型须分别出现。输出：\n" + out)
-        phold_lines = [l for l in out.splitlines() if "mPhase = PHold" in l]
-        self.assertTrue(any("mFlag = False" in l for l in phold_lines),
-                        msg="缺 mFlag=False 的完整构型行。输出：\n" + out)
-        self.assertTrue(any("mFlag = True" in l for l in phold_lines),
-                        msg="缺 mFlag=True 的完整构型行。输出：\n" + out)
-        self.assertNotEqual(plain, flagged, msg="夹具自身：两构型必须仅 mFlag 不同")
-
-    def test_snapshot_transitions_carry_full_facts(self):
-        """快照须列出每条 checked legal transition，并带完整 obs / full from / full to / effects。"""
-        proc = self.run_driver("snapshot")
-        out = self.out(proc)
-        self.assertEqual(proc.returncode, 0, msg="snapshot 应退出 0。输出：\n" + out)
-        lines = [l for l in out.splitlines() if l.startswith("TRANS ")]
-        self.assertTrue(lines, msg="快照须列出每条 checked legal transition。输出：\n" + out)
-
-        obs_plain = obs("EvHold", at=100)
-        obs_flag = obs("EvHoldFlag", at=100)
-        from0 = model()
-        to_plain = model(phase="PHold", refs=("1",), last=100)
-        to_flag = model(phase="PHold", refs=("1",), last=100, flag=True)
-
-        hit_plain = [l for l in lines
-                     if obs_plain in l and from0 in l and to_plain in l and "[EffectA]" in l]
-        hit_flag = [l for l in lines
-                    if obs_flag in l and from0 in l and to_flag in l and "[EffectA]" in l]
-        self.assertTrue(hit_plain, msg="TRANS 行须含完整 obs/from/to/effects。输出：\n" + out)
-        self.assertTrue(
-            hit_flag,
-            msg="仅 mFlag 不同的目标构型必须产生不同 TRANS 行（全 fact diff）。输出：\n" + out)
-        for l in lines:
-            self.assertIn("Observation {", l, msg="TRANS 行的 obs 必须完整。行：%s" % l)
-            self.assertIn("Model {", l, msg="TRANS 行的 from/to 必须完整。行：%s" % l)
 
     def test_render_uses_event_name_not_full_observation(self):
         """render 的事件名必须取自 obsEvent 的标签，不得把整段 Observation 当事件名打印。"""
@@ -1219,25 +1169,6 @@ class SnapshotRenderTests(OracleDriverTestBase):
         out = self.out(proc)
         self.assertEqual(proc.returncode, 0, msg="render 应退出 0。输出：\n" + out)
         self.assertIn(r'完成\"态\"', out, msg="标签引号须转义为 \\\"。输出：\n" + out)
-
-    def test_snapshot_lists_required_witnesses(self):
-        """snapshot 列出必需见证供诊断；屏障的无语料计数取自 graph 的 WITNESS DEFERRED。
-        无见证的机器不得出现 WITNESS 行。"""
-        proc = self.run_driver("snapshot", variant="witnessok")
-        out = self.out(proc)
-        self.assertEqual(proc.returncode, 0, msg="snapshot 应退出 0。输出：\n" + out)
-        self.assertIn("WITNESS PRefWhenHeld|EvHold", out,
-                      msg="须逐条列出见证：WITNESS <prop>|<Ev,…>。输出：\n" + out)
-        proc = self.run_driver("snapshot", variant="witnessgap")
-        out = self.out(proc)
-        self.assertEqual(proc.returncode, 0, msg="snapshot 应退出 0。输出：\n" + out)
-        self.assertIn("WITNESS PRefWhenHeld|EvHold,EvFinish,EvHold", out,
-                      msg="见证路径须按声明顺序逐项列出。输出：\n" + out)
-        proc = self.run_driver("snapshot")
-        out = self.out(proc)
-        self.assertEqual(proc.returncode, 0, msg="snapshot 应退出 0。输出：\n" + out)
-        self.assertNotIn("WITNESS ", out,
-                         msg="requiredWitnesses 为空的机器不得出现 WITNESS 行。输出：\n" + out)
 
     def test_render_rejects_dangling_detail_label(self):
         """detail 标签引用不存在的 detail（悬空）必须让 render 失败。"""

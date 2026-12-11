@@ -26,12 +26,21 @@ VALID_SPEC = """# 示例系统 — 权威规格（Spec）
 **受众:** 开发
 **范围:** 测试
 **治理:** 变更先确认设计图，再归因决策日志
-**变更历史:** 见 history/
+**变更历史:** 见 §9 决策日志与 Git。
 
 ## 1. 背景与目标
 ### 1.0 设计图景
 入口 -> 操作者检查 spec -> 成功: 记录结论; 失败: 返回错误。
 spec 是唯一权威。
+
+### 1.1 目标
+
+- 说明发布结果。
+
+### 1.2 非目标（Out of Scope）
+
+- 不定义部署方式。
+- 不覆盖历史数据迁移。
 
 ## 2. 术语表
 | 术语 | 定义 |
@@ -139,11 +148,68 @@ class AuditTemplateSelfTest(unittest.TestCase):
         self.assertIn("1.0 设计图景", completed.stdout)
 
     def test_empty_design_view_fails(self):
-        spec_text = VALID_SPEC.replace("入口 -> 操作者检查 spec -> 成功: 记录结论; 失败: 返回错误。", "\n### 1.1 为什么写")
+        spec_text = VALID_SPEC.replace("入口 -> 操作者检查 spec -> 成功: 记录结论; 失败: 返回错误。\nspec 是唯一权威。", "")
         with self._fixture(spec_text=spec_text) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("设计图景", completed.stdout)
+
+    def test_scope_sections_reject_goal_ids(self):
+        for item in ("- 说明发布结果。", "- 不定义部署方式。"):
+            with self.subTest(item=item):
+                marked = VALID_SPEC.replace(item, "- **GOAL-1** " + item[2:])
+                with self._fixture(spec_text=marked) as (_, tmp, manifest_path):
+                    completed = _run(tmp, manifest_path)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("GOAL", completed.stdout)
+
+    def test_goals_require_one_top_level_bullet_per_line(self):
+        for invalid in ("说明发布结果。", "- 说明发布\n  结果。", "- - 说明发布结果。"):
+            with self.subTest(goals=invalid):
+                marked = VALID_SPEC.replace("- 说明发布结果。", invalid)
+                with self._fixture(spec_text=marked) as (_, tmp, manifest_path):
+                    completed = _run(tmp, manifest_path)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("目标必须每行一个", completed.stdout)
+
+    def test_non_goals_require_one_top_level_bullet_per_line(self):
+        original = "- 不定义部署方式。\n- 不覆盖历史数据迁移。"
+        for invalid in ("", "不定义部署方式。", "- 不定义\n  部署方式。",
+                        "- 不定义部署方式。\n  - 不覆盖历史数据迁移。",
+                        "```text\n- 不定义部署方式。\n```"):
+            with self.subTest(non_goals=invalid):
+                spec = VALID_SPEC.replace(original, invalid).replace(
+                    "1.1 目标", "1.2 目标").replace("1.2 非目标", "1.3 非目标")
+                with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+                    completed = _run(tmp, manifest_path)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("非目标", completed.stdout)
+
+    def test_goal_section_after_design_fence_is_checked(self):
+        spec = VALID_SPEC.replace("spec 是唯一权威。\n\n### 1.1 目标",
+                                  "spec 是唯一权威。\n```text\n图示入口\n```\n### 1.1 目标")
+        spec = spec.replace("- 说明发布结果。", "未列成项目的目标。")
+        with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+            completed = _run(tmp, manifest_path)
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("目标必须每行一个", completed.stdout)
+
+    def test_scope_headings_are_required(self):
+        for title in ("### 1.1 目标", "### 1.2 非目标（Out of Scope）"):
+            with self.subTest(title=title):
+                spec = VALID_SPEC.replace(title, "### 1.4 其他")
+                with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+                    completed = _run(tmp, manifest_path)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("缺少小节", completed.stdout)
+
+    def test_design_view_can_contain_just_a_fenced_diagram(self):
+        spec = VALID_SPEC.replace("入口 -> 操作者检查 spec -> 成功: 记录结论; 失败: 返回错误。\nspec 是唯一权威。",
+                                  "```text\n入口 -> 检查发布结果\n```")
+        spec = spec.replace("- 说明发布结果。", "- 说明 spec 发布结果。")
+        with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+            completed = _run(tmp, manifest_path)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
     def test_valid_spec_passes(self):
         with self._fixture() as (_, tmp, manifest_path):

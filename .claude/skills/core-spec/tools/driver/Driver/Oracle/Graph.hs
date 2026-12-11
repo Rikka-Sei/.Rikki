@@ -197,6 +197,9 @@ graphReport =
       fails =
         boundProblems
           ++ exViolations e
+          ++ [ "FAIL invariants-missing 样本前缀内没有任何不变式"
+             | all (null . O.invariants) (exModels e)
+             ]
           ++ [ "FAIL assumedfair-missing 无 AssumedFair 声明（bounded = False）"
              | not fairOk
              ]

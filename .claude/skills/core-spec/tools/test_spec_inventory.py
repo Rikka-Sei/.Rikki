@@ -60,7 +60,7 @@ class InventoryTest(unittest.TestCase):
             root = pathlib.Path(tmp)
             spec = root / "docs" / "specs" / "beta" / "spec.md"
             spec.parent.mkdir(parents=True)
-            spec.write_text("## 1. 背景与目标\n### 1.0 设计图景\n\n### 1.1 为什么写\n", encoding="utf-8")
+            spec.write_text("## 1. 背景与目标\n### 1.0 设计图景\n\n### 1.1 目标\n", encoding="utf-8")
             row, = spec_inventory.collect(root)
             self.assertFalse(row["design_view"])
 

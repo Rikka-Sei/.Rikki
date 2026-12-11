@@ -235,7 +235,7 @@ ORACLE-END sample|object-1|1|checkpoint
 
 - **`UNVERIFIED` 不等于绿**：它是“证据未触达/待补”，退出码 `3`，不得计入 strict pass，也不得当作成功（这正是要避免的伪证明）。
 - 屏障对 `--oracle`：只有退出码 `0` 记 strict pass；`3` 报告为“非绿·待补语料”；`2`/`1` 直接红。
-- **空语料不得跳过即绿**：`requiredWitnesses` 非空而该机器 `traces/` 无任何 `.oracle` 时，屏障层报 `UNVERIFIED` 并置 `strict=no`（退 3），不得将缺少证据视为通过。屏障判定“非空”的唯一强制来源：`graph` 输出的 `WITNESS DEFERRED <n>`（`n = length requiredWitnesses`，无条件输出、`n` 可为 0）；`snapshot` 的 `WITNESS <prop>|<Ev,…>` 行只是附加报告（供人/测试阅读，不参与屏障判定，也不得在屏障里作为回退来源）。不得对该值做文本匹配或正则猜测；读不出该行时 fail-closed：视作 `n > 0`（不得当 0 误判通过）。此时不调用 `tracecheck`（无语料）。
+- **空语料不得跳过即绿**：`requiredWitnesses` 非空而该机器 `traces/` 无任何 `.oracle` 时，屏障层报 `UNVERIFIED` 并置 `strict=no`（退 3）。声明条数只取 `graph` 输出的 `WITNESS DEFERRED <n>`（`n = length requiredWitnesses`，无条件输出，`n` 可为 0）；读不出按 `n > 0` 处理，不把缺少证据视为通过。无语料时不调用 `tracecheck`。
 - 只有 `requiredWitnesses` 为空（`n = 0`，或无 `ORACLE` 块的旧代机器）且无语料时才允许跳过（屏障不红），但**该机器不计 strict pass**：屏障整体此时退 `3`（非绿·待补语料），只有全部机器都 strict pass 时才退 `0`。零证据不得算绿。
 - **`n = 0` 且有语料时照常 strict 判定**：正常运行 `tracecheck`（见证列表为空，不产生 `UNVERIFIED`），只要其全部语料 PASS 且 `graph` 无失败行，该机器可 strict pass。与“有语料”的充要条件不冲突。
 - **空文件 ≠ 无文件**：`.oracle` 文件存在但零记录时，交 `tracecheck` 按 §5 `empty` 判 `FAIL`（退 2）。“无语料”是屏障层判定（不调驱动），“空文件”是驱动层拒绝；两者不得混为一谈。
@@ -283,7 +283,7 @@ ORACLE-END sample|object-1|1|checkpoint
 
 ## 7. 多机器路由
 
-1. 每个 `ORACLE:<machine>` 是独立机器，单独编译、单独快照、单独评审。
+1. 每个 `ORACLE:<machine>` 是独立机器，单独编译、验证和评审。
 2. 语料按机器分文件：`docs/specs/<name>/traces/<machine>.oracle`。
 3. **一个机器只路由所属语料**：屏障按文件名取期望机器名，喂给对应机器的驱动实例；记录 `machine` 不一致即拒。
 4. 跨机器不得混装同一文件；事件、效果、错误构造子不得跨机器解析。
@@ -303,28 +303,25 @@ ORACLE-END sample|object-1|1|checkpoint
 ## 9. 门与工具布局
 
 ```text
-.claude/skills/core-spec/tools/driver/SpecOracle.hs            # 固定驱动入口：snapshot / render / tracecheck / graph
+.claude/skills/core-spec/tools/driver/SpecOracle.hs            # 固定驱动入口：render / tracecheck / graph
 .claude/skills/core-spec/tools/driver/Driver/Oracle/Trace.hs   # 迹线解析 + 拒绝矩阵
 .claude/skills/core-spec/tools/driver/Driver/Oracle/Graph.hs   # 前缀 BFS / 最短反例 / 覆盖
-.claude/skills/core-spec/tools/driver/Driver/Oracle/Snapshot.hs# 快照 + 不变式
 .claude/skills/core-spec/tools/driver/Driver/Oracle/Render.hs  # 视图渲染（非证据）
 .claude/skills/core-spec/tools/driver/Driver/Oracle/Labels.hs  # ORACLE-LABEL 数据模块生成目标
 .claude/skills/core-spec/tools/test_spec_oracle.py             # 负控（§5 全矩阵）
 .claude/skills/core-spec/tools/test_corespec_oracle_extract.py # 围栏提取自测（不误吞旧代块）
-.claude/skills/core-spec/tools/spec_barrier.py                 # 增加 --oracle 模式；旧路径不变
-docs/specs/<domain>/snapshots/<machine>.oracle.snap.gz        # 快照存储（检查门只认此形态）
+.claude/skills/core-spec/tools/spec_barrier.py                 # --oracle 选择 ORACLE；--update-rendered 只更新生成图
 ```
 
 | 门 | 判据 |
 |---|---|
-| 编译门 | `ghc -Wall` 编译 `Oracle` + `SpecOracle` 成功。警告如实报告，**不得主张零 warning**；驱动输出面：`graph` **必须无条件输出** `WITNESS DEFERRED <n>`（`n` 可为 0；屏障判“无语料”的**唯一强制来源**，读不出即 fail-closed 视作 `n>0`）；`snapshot` 的 `WITNESS <prop>|<Ev,…>` 行为附加报告（供人/测试，不参与屏障判定） |
-| 快照存储门 | 工件 `snapshots/<machine>.oracle.snap.gz`：确定性无损 gzip（`MTIME=0`、无 `FNAME`/注释、level 9）——同一全文同一字节。读侧有界流式解压（防 gzip 炸弹；不拼接多成员）+ 严格 UTF-8，解压后按 `norm_eol` 语义与被求值输出做**完整全文**比较（不存 hash、不抽样、不做前缀/长度近似）。损坏 / 截断 / CRC 不符 / 非法 gzip / 尾随非 gzip 数据 / 非 UTF-8 / 解压超 512 MiB / 落盘超 64 MiB **一律硬失败退 1**（不得退 3 冒充未验证、不得退 0 伪绿、不得截断当通过）。旧明文 `.oracle.snap` 不作验收来源：单独存在或与 gz 并存都硬失败，检查门不就地迁移；迁移只在 `--oracle --update-snapshot`——先对全部机器编译求值合法，再整组落盘；既有 gz 解压后等价则不重写（字节与 mtime 稳定），不可信（含跨 zlib 版本字节差异）则按嵌入代码重建；旧明文在 gz 原子替换成功且预校验通过后才删除 |
+| 编译门 | `ghc -Wall` 编译 `Oracle` + `SpecOracle` 成功。警告如实报告，不得主张零 warning |
 | 迹线门 | 每个 `traces/*.oracle` 重放无 `FAIL`；`WARN` 只允许 target-ahead；**对每条记录的 `to` 求 `invariants`，任一 `False` 即 `FAIL invariant <prop> #<n>`（退 2）**；判 `requiredWitnesses` 连续序列命中，未触达报 `UNVERIFIED`（退 3）；`requiredWitnesses` 非空而语料为空 → `UNVERIFIED`+`strict=no`（不得跳过即绿） |
-| 图门 | `bounded=True` 用 `samples` 前缀 BFS + 义务/不变式/死路 + 最短反例；`bounded=False` 只查声明前缀并报告假设；**无条件输出 `WITNESS DEFERRED <n>`；`n>0` 时置 `strict=no`**（**图不判见证，也不得自报 `UNVERIFIED`**） |
+| 图门 | 用 `samples` 探索 `bound` 声明的前缀，检查不变式、进展义务和死路，并报告最短反例；前缀中没有任何不变式也失败。`bounded=False` 仍只检查有限前缀，并报告公平性假设。始终输出 `WITNESS DEFERRED <n>`；`n>0` 时置 `strict=no`。图门不判见证，也不自报 `UNVERIFIED` |
 | 退出码 | `0` 全 PASS（strict pass，全部机器都 strict pass）；`1` 用法错误；`2` 有 FAIL；`3` 有 `UNVERIFIED`/`WARN`，**或存在因无语料而跳过（零证据）的机器**（非绿，不计 strict pass） |
 | 屏障组合判定 | 某机器 strict pass ⇔ 该机器 `graph` 无失败行（退出码 ∈ {0,3}）**且**其全部语料 `tracecheck` 退 `0` **且**有语料；`WITNESS DEFERRED` 与 `graph` 自身 `strict=no` 对屏障**中性** |
 | 负控门 | `test_spec_oracle.py` 覆盖 §5 全矩阵，每类必被拒 |
-| 视图门 | `RENDERED:<name>` 围栏与驱动 render 一致（仅视图） |
+| 视图门 | `RENDERED-ORACLE:<name>` 围栏与驱动 render 一致（仅视图） |
 | 评审门 | 评审材料哈希新鲜、无未闭环 `BLOCKING` |
 
 旧代兼容显示：旧代门结论输出前缀 `[legacy]`，报告标注 `unverified`，不计入 strict pass。

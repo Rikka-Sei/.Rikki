@@ -5,7 +5,6 @@
 -- 匹配业务见证、按 §4.4 给出三态退出码。实现侧只写观察，本驱动不参与运行时决策。
 --
 -- 用法：
---   SpecOracle snapshot
 --   SpecOracle render
 --   SpecOracle graph
 --   SpecOracle tracecheck <machine>      -- 语料从 stdin 读入
@@ -17,7 +16,6 @@ module Main (main) where
 
 import Driver.Oracle.Graph (graphReport)
 import Driver.Oracle.Render (labelProblems, renderDiagram)
-import Driver.Oracle.Snapshot (snapshotLines)
 import Driver.Oracle.Trace (traceCheck)
 import System.Environment (getArgs)
 import System.Exit (ExitCode (ExitFailure), exitSuccess, exitWith)
@@ -29,7 +27,6 @@ main = do
   hSetEncoding stderr utf8
   args <- getArgs
   case args of
-    ["snapshot"] -> mapM_ putStrLn snapshotLines
     ["render"] -> do
       let problems = labelProblems
       if null problems
@@ -47,7 +44,7 @@ main = do
       mapM_ putStrLn ls
       exitWithCode code
     _ -> do
-      hPutStrLn stderr "用法: SpecOracle <snapshot|render|graph|tracecheck <machine>>"
+      hPutStrLn stderr "用法: SpecOracle <render|graph|tracecheck <machine>>"
       exitWith (ExitFailure 1)  -- 用法错误（§4.4 码 1）
 
 -- | 驱动退出码映射：0 全 PASS；其余按 §4.4（2 FAIL / 3 UNVERIFIED·WARN）。
