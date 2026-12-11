@@ -22,9 +22,16 @@ import json
 import pathlib
 import re
 import sys
+from collections import Counter
 
 DEFAULT_MANIFEST = "audit_manifest.json"
 
+_STATUS_HEADER = re.compile(
+    r"^[ \t]*\*\*状态(?:[:：]\*\*|\*\*[ \t]*[:：])[ \t]*(.*)$", re.MULTILINE
+)
+_STATUS_VALUE = re.compile(
+    r"(draft|authoritative)(?:[ \t]*[（(][^）)\n]*[）)])?[ \t]*", re.IGNORECASE
+)
 _ID_BOUNDARY_L = r"(?<![A-Za-z0-9_])"
 _ID_BOUNDARY_R = r"(?![A-Za-z0-9_])"
 _SCOPE_SECTION = re.compile(
@@ -186,8 +193,11 @@ def _validate_manifest(manifest: dict) -> list[str]:
             if "name" not in anchor or not isinstance(anchor["name"], str) \
                     or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", anchor["name"]):
                 errors.append(f"test_anchors[{index}].name 必须是合法函数标识符")
-            if "source_globs" not in anchor or not isinstance(anchor["source_globs"], list):
-                errors.append(f"test_anchors[{index}].source_globs 必须是 list")
+            globs = anchor.get("source_globs")
+            if not isinstance(globs, list) or not all(isinstance(glob, str) and glob for glob in globs):
+                errors.append(f"test_anchors[{index}].source_globs 必须是字符串 list")
+            if not isinstance(anchor.get("required", True), bool):
+                errors.append(f"test_anchors[{index}].required 必须是布尔值")
     barriers = manifest.get("barriers", [])
     if isinstance(barriers, list):
         for index, barrier in enumerate(barriers):
@@ -197,9 +207,9 @@ def _validate_manifest(manifest: dict) -> list[str]:
             if not isinstance(barrier.get("name"), str) or not barrier["name"].strip():
                 errors.append(f"barriers[{index}].name 必须是非空字符串")
             command = barrier.get("command")
-            if not isinstance(command, list) or not command \
-                    or not all(isinstance(part, str) for part in command):
-                errors.append(f"barriers[{index}].command 必须是非空字符串 list")
+            if (not isinstance(command, list) or not command
+                    or not all(isinstance(part, str) for part in command) or not command[0].strip()):
+                errors.append(f"barriers[{index}].command 必须包含可执行命令及字符串参数")
     return errors
 
 
@@ -322,6 +332,32 @@ def _section_at(spans: list[tuple[str, int, int]], offset: int) -> str:
         if start <= offset < end:
             return heading.split(".", 1)[0]
     return "0"
+
+
+def _check_requirements(masked: str, spans: list[tuple[str, int, int]],
+                        prefix: str, minimum: int) -> list[str]:
+    """只把 §4 以需求 ID 开头的条目算作定义，正文中的其他 ID 是引用。"""
+    token = re.escape(prefix) + r"\d+" + _ID_BOUNDARY_R
+    declaration = re.compile(
+        r"^[ \t]*(?:\|[ \t]*|(?:[-+*]|\d+[.)])[ \t]+|"
+        r"#{1,6}[ \t]+(?:\d+(?:\.\d+)*\.?[ \t]+)?)?"
+        r"(?:`+|\*\*|__)?(" + token + r")", re.MULTILINE)
+    defined = Counter(
+        req_id for heading, start, end in spans if heading.partition(".")[0] == "4"
+        for req_id in declaration.findall(masked, start, end)
+    )
+    mentioned = set(re.findall(_ID_BOUNDARY_L + token, masked))
+    duplicates = sorted(req_id for req_id, count in defined.items() if count > 1)
+    undefined = sorted(mentioned - defined.keys())
+
+    errors: list[str] = []
+    if len(defined) < minimum:
+        errors.append(f"需求 ID 至少定义 {minimum} 个，实际 {len(defined)} 个")
+    if duplicates:
+        errors.append(f"需求 ID 重复定义: {', '.join(duplicates)}")
+    if undefined:
+        errors.append(f"引用未定义需求 ID: {', '.join(undefined)}")
+    return errors
 
 
 def _bounded_findall(text: str, term: str) -> list[re.Match]:
@@ -569,9 +605,30 @@ def _rust_test_fn_pattern(name: str) -> re.Pattern[str]:
     )
 
 
+_GO_NON_CODE = re.compile(
+    r"//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|`[^`]*(?:`|\Z)"
+    r"""|"(?:\\[^\n]|[^"\\\n])*"|'(?:\\[^\n]|[^'\\\n])*'"""
+)
+
+
+def _go_test_fn_pattern(name: str) -> re.Pattern[str] | None:
+    """匹配 Go 测试入口的声明形状，实际可运行性由屏障命令验证。"""
+    for prefix, arg_type in (("Test", "T"), ("Benchmark", "B"), ("Fuzz", "F")):
+        suffix = name.removeprefix(prefix)
+        if suffix == name or (suffix and suffix[0].islower()):
+            continue
+        return re.compile(
+            rf"^[ \t]*func[ \t]+{re.escape(name)}\s*\(\s*"
+            rf"(?:[^\W\d]\w*\s*)?\*\s*(?:[^\W\d]\w*\s*\.\s*)?{arg_type}"
+            r"\s*,?\s*\)[ \t]*\{",
+            re.MULTILINE,
+        )
+    return None
+
+
 def _test_anchor_count(repo_root: pathlib.Path, globs: list[str], name: str) -> int:
-    """统计测试锚点：*.rs 只认真实 `#[test]` 函数声明，其它文件沿用 Go `func 名称(`。"""
-    go_pattern = re.compile(rf"func\s+{re.escape(name)}\s*\(")
+    """统计 Rust 测试声明和 Go _test.go 中的测试入口，排除注释及字面量。"""
+    go_pattern = _go_test_fn_pattern(name)
     rust_pattern: re.Pattern[str] | None = None
     total = 0
     for glob_pattern in globs:
@@ -586,8 +643,9 @@ def _test_anchor_count(repo_root: pathlib.Path, globs: list[str], name: str) -> 
                 if rust_pattern is None:
                     rust_pattern = _rust_test_fn_pattern(name)
                 total += len(rust_pattern.findall(_mask_rust_comments_and_strings(text)))
-            else:
-                total += len(go_pattern.findall(text))
+            elif go_pattern is not None and path.name.endswith("_test.go"):
+                masked = _GO_NON_CODE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), text)
+                total += len(go_pattern.findall(masked))
     return total
 
 
@@ -610,27 +668,59 @@ def _check_test_anchors(anchors: list, repo_root: pathlib.Path,
                 warnings.append(message + "（draft/非必需，暂不阻断）")
 
 
-def run_audit(manifest_path: str | pathlib.Path) -> tuple[list[str], list[str]]:
-    manifest_path = pathlib.Path(manifest_path).resolve()
+def load_audit_inputs(manifest_path: pathlib.Path) -> tuple[dict, str, pathlib.Path]:
+    """读取审计器和屏障共用的清单、正文及仓库根目录。"""
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except OSError as exc:
-        return [f"无法读取 manifest: {exc}"], []
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"无法读取 manifest: {exc}") from exc
     except json.JSONDecodeError as exc:
-        return [f"manifest JSON 非法: {exc}"], []
+        raise ValueError(f"manifest JSON 非法: {exc}") from exc
 
-    errors: list[str] = _validate_manifest(manifest)
-    warnings: list[str] = []
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest 必须是 JSON 对象")
+    errors = _validate_manifest(manifest)
     if errors:
-        return errors, warnings
+        raise ValueError("\n".join(errors))
 
     base_dir = manifest_path.parent
     spec_file = (base_dir / manifest["spec_file"]).resolve()
     repo_root = (base_dir / manifest["repo_root"]).resolve()
     try:
-        raw_text = spec_file.read_text(encoding="utf-8")
-    except OSError as exc:
-        return [f"无法读取 spec: {exc}"], warnings
+        spec_text = spec_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"无法读取 spec: {exc}") from exc
+    return manifest, spec_text, repo_root
+
+
+def check_acceptance_evidence(manifest: dict, spec_text: str,
+                              repo_root: pathlib.Path) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    header = re.split(r"^#{2,6}[ \t]+", spec_text, maxsplit=1, flags=re.MULTILINE)[0]
+    states = _STATUS_HEADER.findall(_mask_fenced_blocks(header))
+    status = _STATUS_VALUE.fullmatch(states[0]) if len(states) == 1 else None
+    spec_status = manifest["spec_status"]
+    if status is None:
+        errors.append("spec.md 头部必须声明唯一状态 Draft 或 Authoritative")
+    elif status[1].lower() != spec_status:
+        errors.append(f"正文状态 {status[1]} 与 manifest spec_status={spec_status} 不一致")
+    if spec_status == "authoritative":
+        if not any(anchor.get("required", True) for anchor in manifest["test_anchors"]):
+            errors.append("authoritative 规格必须声明至少一个必需测试锚点")
+        if not manifest["barriers"]:
+            errors.append("authoritative 规格必须声明至少一条验收屏障命令")
+    _check_test_anchors(manifest["test_anchors"], repo_root, spec_status, errors, warnings)
+    return errors, warnings
+
+
+def run_audit(manifest_path: str | pathlib.Path) -> tuple[list[str], list[str]]:
+    try:
+        manifest, raw_text, repo_root = load_audit_inputs(pathlib.Path(manifest_path).resolve())
+    except ValueError as exc:
+        return str(exc).splitlines(), []
+
+    errors, warnings = check_acceptance_evidence(manifest, raw_text, repo_root)
 
     errors.extend(_check_state_diagrams(raw_text))
     masked = _mask_fenced_blocks(raw_text)
@@ -670,15 +760,8 @@ def run_audit(manifest_path: str | pathlib.Path) -> tuple[list[str], list[str]]:
 
 
     warnings.extend(_check_input_matrix(masked))
-    requirement_prefix = manifest.get("requirement_prefix", "REQ-")
-    requirement_matches = list(re.finditer(
-        _ID_BOUNDARY_L + re.escape(requirement_prefix) + r"(\d+)" + _ID_BOUNDARY_R, masked))
-    requirement_ids = [match.group(1) for match in requirement_matches]
-    duplicates = sorted({rid for rid in requirement_ids if requirement_ids.count(rid) > 1})
-    if len(requirement_ids) < manifest.get("min_requirements", 0):
-        errors.append(f"需求 ID 至少 {manifest['min_requirements']} 个，实际 {len(requirement_ids)} 个")
-    if duplicates:
-        errors.append(f"需求 ID 重复: {', '.join(requirement_prefix + rid for rid in duplicates)}")
+    errors.extend(_check_requirements(
+        masked, spans, manifest["requirement_prefix"], manifest["min_requirements"]))
 
     latest = manifest["latest_decision"]
     decision_ids = sorted(decision.get("decision_id", "") for decision in manifest["decisions"])
@@ -728,8 +811,6 @@ def run_audit(manifest_path: str | pathlib.Path) -> tuple[list[str], list[str]]:
             label, contracts, repo_root, expect_zero, spec_status)
         errors.extend(contract_errors)
         warnings.extend(contract_warnings)
-    _check_test_anchors(manifest.get("test_anchors", []), repo_root,
-                        spec_status, errors, warnings)
     return errors, warnings
 
 

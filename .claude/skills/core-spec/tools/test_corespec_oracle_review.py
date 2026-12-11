@@ -80,9 +80,35 @@ class OracleReviewCliTest(unittest.TestCase):
                 self.fail(f"spec_review 拒绝参数 {argv}：SystemExit({exc.code})")
         return rc, out.getvalue()
 
-    def test_oracle_check_without_record_fails(self) -> None:
+    def test_oracle_check_without_record_is_unverified(self) -> None:
         rc, out = self.run_review([str(self.spec_dir), "--check", "--oracle"])
-        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(rc, 3, out)
+        self.assertIn("[UNVERIFIED] ORACLE 评审门", out)
+
+    def test_oracle_check_with_old_record_is_unverified(self) -> None:
+        reviews = self.spec_dir / "reviews"
+        reviews.mkdir()
+        (reviews / "m.oracle.review.md").write_text(
+            "hash: 0000000000000000\n---\n逐事件已核对。\n", encoding="utf-8")
+        rc, out = self.run_review([str(self.spec_dir), "--check", "--oracle"])
+        self.assertEqual(rc, 3, out)
+        self.assertIn("留档哈希过期", out)
+
+    def test_oracle_check_finds_blocking_after_missing_record(self) -> None:
+        spec_text = (
+            "<!-- ORACLE:first BEGIN -->\n" + F + "haskell\nmodule Oracle where\n" + F + "\n"
+            + "<!-- ORACLE:first END -->\n" + fixture_spec()
+        )
+        (self.spec_dir / "spec.md").write_text(spec_text, encoding="utf-8")
+        reviews = self.spec_dir / "reviews"
+        reviews.mkdir()
+        current_hash = review.machine_hash(spec_text, "m", "Oracle")
+        (reviews / "m.oracle.review.md").write_text(
+            f"hash: {current_hash}\n---\nBLOCKING: 失败分支缺失。\n", encoding="utf-8")
+        rc, out = self.run_review([str(self.spec_dir), "--check", "--oracle"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("[UNVERIFIED] ORACLE 评审门", out)
+        self.assertIn("未闭环阻断项", out)
 
     def test_oracle_emit_writes_oracle_named_material(self) -> None:
         rc, out = self.run_review([str(self.spec_dir), "--emit", "--oracle"])

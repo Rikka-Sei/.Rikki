@@ -9,6 +9,25 @@ import spec_inventory
 
 
 class InventoryTest(unittest.TestCase):
+    def test_reports_zero_specs_before_specs_directory_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self.assertEqual(spec_inventory.collect(root), [])
+            with self.assertRaisesRegex(FileNotFoundError, "项目目录不存在"):
+                spec_inventory.collect(root / "unknown")
+
+    def test_reports_invalid_manifest_without_skipping_other_specs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            specs = pathlib.Path(tmp) / "docs" / "specs"
+            for name, manifest in (("alpha", "[]"), ("beta", '{"audit_baseline": "base-1"}')):
+                spec = specs / name
+                (spec / "tools").mkdir(parents=True)
+                (spec / "spec.md").write_text("**版本:** 1.0\n", encoding="utf-8")
+                (spec / "tools" / "audit_manifest.json").write_text(manifest, encoding="utf-8")
+            alpha, beta = spec_inventory.collect(pathlib.Path(tmp))
+            self.assertEqual(alpha["audit_baseline"], "invalid-manifest")
+            self.assertEqual(beta["audit_baseline"], "base-1")
+
     def test_lists_spec_versions_and_local_tool_differences_without_writing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

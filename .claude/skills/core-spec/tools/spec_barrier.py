@@ -46,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 SKILL_TOOLS = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = SKILL_TOOLS.parents[3]
@@ -275,6 +276,20 @@ def extract_semantics(spec_text: str) -> list[tuple[str, str]]:
 _ORACLE_MARKER_RE = re.compile(r"<!--\s*ORACLE:(\S+)\s+(BEGIN|END)\s*-->")
 _ORACLE_CODE_RE = re.compile(r"\s*\n```haskell\s*\n(.*?)```", re.DOTALL)
 _ORACLE_LABEL_KEYS = ("state", "event", "detail", "note")
+_UNSAFE_FILENAME_CHAR = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_WINDOWS_DEVICE_STEM = re.compile(r"(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³])")
+
+
+def _file_name_key(name: str) -> str:
+    """比较生成文件名时兼容大小写不敏感和 Unicode 规范化的文件系统。"""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _valid_file_component(name: str) -> bool:
+    stem = name.partition(".")[0].rstrip()
+    return (bool(name) and not name.endswith((".", " "))
+            and _UNSAFE_FILENAME_CHAR.search(name) is None
+            and _WINDOWS_DEVICE_STEM.fullmatch(stem.casefold()) is None)
 
 
 def _oracle_fence(name: str, kind: str) -> re.Pattern:
@@ -298,6 +313,8 @@ def extract_oracles(spec_text: str) -> list[tuple[str, str]]:
     for idx in range(0, len(markers), 2):
         begin, end = markers[idx], markers[idx + 1]
         name = begin.group(1)
+        if not _valid_file_component(name):
+            raise ValueError(f"ORACLE 机器名必须是安全的单个文件名：{name!r}")
         if begin.group(2) != "BEGIN":
             raise ValueError(f"ORACLE:{name} 的 END 先于 BEGIN：围栏未闭合")
         if end.group(2) != "END":
@@ -305,9 +322,10 @@ def extract_oracles(spec_text: str) -> list[tuple[str, str]]:
                 f"ORACLE:{name} 的 BEGIN 未闭合（下一个标记是 BEGIN:{end.group(1)}）")
         if end.group(1) != name:
             raise ValueError(f"ORACLE BEGIN({name}) 与 END({end.group(1)}) 名称不符")
-        if name in seen:
-            raise ValueError(f"重复的 ORACLE 机器：{name}")
-        seen.add(name)
+        file_key = _file_name_key(name)
+        if file_key in seen:
+            raise ValueError(f"重复的 ORACLE 机器文件名：{name}")
+        seen.add(file_key)
         code_m = _ORACLE_CODE_RE.match(spec_text, begin.end())
         if code_m is None or code_m.end() > end.start():
             raise ValueError(f"ORACLE:{name} 的 BEGIN 之后未紧随 ```haskell 代码块")
@@ -465,21 +483,30 @@ def resolve_corespec_imports(code: str, stack: tuple[str, ...] = (),
     ``module_name="Oracle"``（新代）取对方 ``ORACLE`` 块并按 ``module Oracle`` 改名。
     """
     modules: list[tuple[str, str]] = []
-    seen_alias: dict[str, str] = {}
+    seen_alias: dict[str, tuple[str, str]] = {}
     loader = load_oracle_block if module_name == "Oracle" else load_semantics_block
+    fixed_modules = {"main", module_name.casefold()}
+    if module_name == "Oracle":
+        fixed_modules.add(ORACLE_DRIVER_PATH.stem.casefold())
+    else:
+        fixed_modules.update((DRIVER_PATH.stem.casefold(), "labels"))
 
     def walk(raw: str, walk_stack: tuple[str, ...]) -> str:
         def replace(match: re.Match) -> str:
             spec_name, sem_name, alias = match.group(1), match.group(2), match.group(3)
             key = f"{spec_name}/{sem_name}"
+            file_key = _file_name_key(alias)
+            if file_key in fixed_modules or not _valid_file_component(alias):
+                raise CorespecImportError(f"导入别名 {alias} 与固定模块或保留文件名冲突")
             if key in walk_stack:
                 cycle = " -> ".join((*walk_stack, key))
                 raise CorespecImportError(f"corespec import 成环：{cycle}")
-            if alias in seen_alias and seen_alias[alias] != key:
+            previous = seen_alias.get(file_key)
+            if previous is not None and previous != (alias, key):
                 raise CorespecImportError(
-                    f"别名 {alias} 已用于 {seen_alias[alias]}，不能再指向 {key}"
+                    f"别名 {alias}（{key}）的文件名与 {previous[0]}（{previous[1]}）冲突"
                 )
-            seen_alias[alias] = key
+            seen_alias[file_key] = (alias, key)
             imported = loader(spec_name, sem_name)
             rewritten = rewrite_as_module(imported, alias, module_name)
             rewritten = walk(rewritten, walk_stack + (key,))
@@ -725,14 +752,14 @@ def update_oracle_rendered_fences(spec_md: pathlib.Path,
 # ORACLE 门：驱动退出码约定（契约 §4.4）与屏障映射。
 #   驱动 0=全 PASS、1=用法错、2=有 FAIL、3=有 UNVERIFIED/WARN
 #   屏障 0=全部 strict pass、1=有 FAIL、2=用法错、3=无 FAIL 但有 UNVERIFIED/WARN
-DRIVER_OK, DRIVER_USAGE, DRIVER_FAIL, DRIVER_UNVERIFIED = 0, 1, 2, 3
+DRIVER_OK, DRIVER_USAGE, DRIVER_UNVERIFIED = 0, 1, 3
 ORACLE_USAGE_RC = 2
 
 # 驱动输出行分类：只有"真" FAIL 与"真" WARN/UNVERIFIED 参与判定。
 # ``WITNESS DEFERRED``、graph 自身 ``STRICT no``、partial coverage/BOUND/COVERAGE 之类
 # 报告行都是**中性**标记，不得据此判非绿（契约 §4.4）。
-_ORACLE_FAIL_PREFIX = ("FAIL ", "OBLIGFAIL ", "DEADEND ", "INV ")
-_WITNESS_DEFERRED_RE = re.compile(r"WITNESS\s+DEFERRED\s+(\d+)")
+_ORACLE_FAIL_PREFIX = "FAIL "
+_WITNESS_DEFERRED_RE = re.compile(r"WITNESS DEFERRED ([0-9]+)")
 
 
 def _oracle_line_class(text: str) -> tuple[bool, bool]:
@@ -742,41 +769,38 @@ def _oracle_line_class(text: str) -> tuple[bool, bool]:
         line = raw.strip()
         if not line:
             continue
-        if line.startswith(_ORACLE_FAIL_PREFIX) or "|FAIL|" in line:
+        if line.startswith(_ORACLE_FAIL_PREFIX):
             fail = True
-        elif line.startswith(("WARN", "UNVERIFIED")):
+        elif line.startswith(("WARN ", "UNVERIFIED ")):
             unverified = True
     return fail, unverified
 
 
-def _oracle_map_rc(rc: int, out: str, *, neutral_when_unverified: bool = False,
+def _oracle_map_rc(rc: int, out: str, *, allow_witness_deferral: bool = False,
                    classify_lines: bool = True) -> int:
     """驱动 (退出码, stdout) → 屏障判定码（0/1/2/3）。
 
-    FAIL 优先：有 FAIL 行或驱动 2 → 1；驱动 1（用法错）→ 2；真 WARN/UNVERIFIED 行 → 3。
-    驱动 3 时要看行分类：``neutral_when_unverified``（``graph``）下若只有中性标记
-    （`WITNESS DEFERRED` / 自身 `STRICT no` / partial coverage）则**中性**，不判非绿；
-    其它模式或出现真 WARN/UNVERIFIED 行时→ 3。超时（124）/无法启动（127）→ 1。
-
-    ``classify_lines=False``（快照/视图）：行语义由各自的门承担（如 ``PROP X|FAIL`` 由性质门
-    打印反例），此处只看退出码，避免抢走更精确的诊断。
+    进程失败优先于部分输出的 WARN。图门退 3 且明确只延后见证时，交给迹线门判定。
+    视图正文只按退出码判定。
     """
     fail, unverified = _oracle_line_class(out) if classify_lines else (False, False)
-    if fail or rc == DRIVER_FAIL:
+    if fail or rc not in (DRIVER_OK, DRIVER_USAGE, DRIVER_UNVERIFIED):
         return 1
     if rc == DRIVER_USAGE:
         return ORACLE_USAGE_RC
     if unverified:
         return ORACLE_UNVERIFIED_RC
     if rc == DRIVER_UNVERIFIED:
-        return 0 if neutral_when_unverified else ORACLE_UNVERIFIED_RC
-    if rc == DRIVER_OK:
-        return 0
-    return 1
+        if allow_witness_deferral and (oracle_witness_count(out) or 0) > 0:
+            strict_lines = [line.strip() for line in out.splitlines() if line.strip().startswith("STRICT ")]
+            if strict_lines == ["STRICT no"]:
+                return 0
+        return ORACLE_UNVERIFIED_RC
+    return 0
 
 
 def _oracle_run_rc(r, *, mode: str, require_output: bool = True,
-                   neutral_when_unverified: bool = False,
+                   allow_witness_deferral: bool = False,
                    classify_lines: bool = True) -> int:
     """一次驱动求值的屏障判定码。退出 0 但空输出仍按失败闭合（1）。
 
@@ -786,7 +810,7 @@ def _oracle_run_rc(r, *, mode: str, require_output: bool = True,
     if r.returncode == DRIVER_OK and require_output and not out.strip():
         print(f"[FAIL] ORACLE {mode} 退出 0 但无输出（失败闭合）", file=sys.stderr, flush=True)
         return 1
-    mapped = _oracle_map_rc(r.returncode, out, neutral_when_unverified=neutral_when_unverified,
+    mapped = _oracle_map_rc(r.returncode, out, allow_witness_deferral=allow_witness_deferral,
                             classify_lines=classify_lines)
     if mapped == ORACLE_USAGE_RC:
         print(f"[USAGE] ORACLE {mode} 用法错：驱动退出码 {r.returncode}（屏障退 {ORACLE_USAGE_RC}）",
@@ -801,8 +825,16 @@ def oracle_witness_count(graph_text: str) -> int | None:
 
     读不出该行返回 ``None``：调用方按 fail-closed 视作 ``n > 0``（不得当作 0 而误判通过）。
     """
-    m = _WITNESS_DEFERRED_RE.search(norm_eol(graph_text))
-    return int(m.group(1)) if m else None
+    markers = [
+        match for line in graph_text.splitlines()
+        if (match := _WITNESS_DEFERRED_RE.fullmatch(line.strip()))
+    ]
+    if len(markers) != 1:
+        return None
+    try:
+        return int(markers[0].group(1))
+    except ValueError:
+        return None
 
 
 def _oracle_compile(spec_dir: pathlib.Path, name: str, code: str, tmp_path: pathlib.Path):
@@ -889,11 +921,11 @@ def check_oracle(spec_dir: pathlib.Path, name: str, code: str) -> int:
         #   只有真 FAIL 或真 WARN/UNVERIFIED 才影响判定（契约 §4.4）。
         print(f"[BARRIER] ORACLE 图门 {name}", flush=True)
         graph_run = run_mode(["graph"])
-        graph_rc = _oracle_run_rc(graph_run, mode="graph", neutral_when_unverified=True)
+        graph_rc = _oracle_run_rc(graph_run, mode="graph", allow_witness_deferral=True)
         graph_out = graph_run.stdout or ""
         if graph_rc == 1:
             for ln in graph_out.splitlines():
-                if ln.strip().startswith(_ORACLE_FAIL_PREFIX) or "|FAIL|" in ln:
+                if ln.strip().startswith(_ORACLE_FAIL_PREFIX):
                     print(f"  反例: {ln}", flush=True)
             return fail(f"ORACLE 图门失败：{name}（驱动退出码 {graph_run.returncode}）")
         if graph_rc == ORACLE_USAGE_RC:
@@ -924,7 +956,12 @@ def check_oracle(spec_dir: pathlib.Path, name: str, code: str) -> int:
                 machine_unverified = True
         else:
             # 空文件（零记录）**不拦**：原样交驱动按 §5 ``empty`` 判 FAIL。
-            trace_text = read_text_retry(trace_path)
+            try:
+                trace_text = read_text_retry(trace_path)
+            except UnicodeDecodeError as exc:
+                return fail(f"trace-encoding：{trace_path} 不是有效的 UTF-8（字节偏移 {exc.start}）")
+            except OSError as exc:
+                return fail(f"无法读取 ORACLE 迹线 {trace_path}：{exc}")
             trace_run = run_mode(["tracecheck", name], norm_eol(trace_text))
             trace_rc = _oracle_run_rc(trace_run, mode="tracecheck")
             out = trace_run.stdout or ""
@@ -971,22 +1008,17 @@ def update_oracle_rendered(spec_dir: pathlib.Path, oracles: list[tuple[str, str]
     return 0
 
 
-def oracle_review_clean(spec_dir: pathlib.Path) -> bool:
-    """ORACLE 评审门：只走 ``spec_review.py --check --oracle``（ORACLE 哈希）。
-
-    绝不把旧代 ``reviews/<name>.review.md``（SEMANTICS/LABEL 哈希）当成新模型留档——
-    哈希对象不同，用错旧评审等于把旧模型的结论当中新模型的通过证据。
-    留档缺失或过期（如 spec 正在 new rev）时本次一律非 strict（不伪绿、不跳过）。
-    """
+def oracle_review_status(spec_dir: pathlib.Path) -> int:
+    """区分评审通过、留档待补和硬失败。"""
     print("[BARRIER] ORACLE 评审门", flush=True)
     r = run([sys.executable, str(SKILL_TOOLS / "spec_review.py"), str(spec_dir),
              "--check", "--oracle"], cwd=REPO_ROOT)
-    if r.returncode != 0:
-        print("[WARN] ORACLE 评审门未通过（ORACLE 哈希接口未接入 / 留档缺失或过期）"
-              "→ 本次非 strict", flush=True)
-        return False
-    print("[PASS] ORACLE 评审门（ORACLE 留档新鲜，无阻断项）", flush=True)
-    return True
+    if r.returncode == 0:
+        print("[PASS] ORACLE 评审门（ORACLE 留档新鲜，无阻断项）", flush=True)
+        return 0
+    if r.returncode == ORACLE_UNVERIFIED_RC:
+        return ORACLE_UNVERIFIED_RC
+    return fail(f"ORACLE 评审门失败（退出码 {r.returncode}）")
 
 
 def run_oracle(spec_dir: pathlib.Path, update_rendered: bool) -> int:
@@ -1032,8 +1064,11 @@ def run_oracle(spec_dir: pathlib.Path, update_rendered: bool) -> int:
         if rc != ORACLE_UNVERIFIED_RC:
             return rc                      # FAIL 优先：立即暴露
         unverified = True                  # 视图/迹线/图未验证：记下并继续扫其余机器
-    if not oracle_review_clean(spec_dir):
+    review_rc = oracle_review_status(spec_dir)
+    if review_rc == ORACLE_UNVERIFIED_RC:
         unverified = True
+    elif review_rc != 0:
+        return review_rc
     if unverified:
         print(f"[UNVERIFIED] ORACLE 本次非 strict 证据（视图锚点/迹线/图/评审之一未验证）；"
               f"退出码 {ORACLE_UNVERIFIED_RC}，不得记成 [PASS]", flush=True)

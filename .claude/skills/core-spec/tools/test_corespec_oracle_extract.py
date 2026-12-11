@@ -22,12 +22,13 @@ sys.path.insert(0, str(TOOLS))
 import spec_barrier as barrier  # noqa: E402
 
 DEFAULT_RENDERED = "stateDiagram-v2\n"
-DEFAULT_GRAPH = "BOUNDED yes\nBOUND 24|4096\nCHECKEDPREFIX models=1 transitions=0 cells=0\nSTRICT yes\n"
+DEFAULT_GRAPH = ("BOUNDED yes\nBOUND 24|4096\nCHECKEDPREFIX models=1 transitions=0 cells=0\n"
+                 "WITNESS DEFERRED 0\nSTRICT yes\n")
 DEFAULT_TRACE = "TRACE ok records=1\nSTRICT yes\n"
-DEFAULT_REVIEW = (2, "")
+DEFAULT_REVIEW = (3, "[UNVERIFIED] 缺少评审留档\n")
 GRAPH_NEUTRAL = ("BOUNDED yes\nBOUND 24|4096\nCHECKEDPREFIX models=1 transitions=0 cells=0\n"
                  "COVERAGE models=1 truncated=yes\n"
-                 "WITNESS DEFERRED 2 (judged by tracecheck)\nSTRICT no\n")
+                 "WITNESS DEFERRED 2\nSTRICT no\n")
 IMPORT_SPEC_A = "synthetic-alpha"
 IMPORT_MACHINE_A = "machine-a"
 IMPORT_SPEC_B = "synthetic-beta"
@@ -143,6 +144,18 @@ class OracleFenceExtractTest(unittest.TestCase):
             "machine-a", "module Oracle where\nx = 2\n")
         with self.assertRaises(ValueError):
             barrier.extract_oracles(text)
+
+    def test_extract_oracles_requires_safe_machine_filename(self) -> None:
+        for name in ("domain/machine", r"domain\machine", "phase:stage", "machine.", "NUL.test", "COM¹"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "安全的单个文件名"):
+                barrier.extract_oracles(oracle_block(name))
+        name = "会话.machine-2@dev"
+        self.assertEqual(barrier.extract_oracles(oracle_block(name))[0][0], name)
+
+    def test_extract_oracles_rejects_machine_filename_collisions(self) -> None:
+        for first, second in (("Machine-A", "machine-a"), ("café", "cafe\u0301")):
+            with self.subTest(first=first, second=second), self.assertRaisesRegex(ValueError, "重复"):
+                barrier.extract_oracles(oracle_block(first) + oracle_block(second))
 
     def test_extract_oracles_rejects_mismatched_end_name(self) -> None:
         text = ("<!-- ORACLE:machine-a BEGIN -->\n```haskell\nmodule Oracle where\n```\n"
@@ -296,11 +309,32 @@ class OracleImportTest(unittest.TestCase):
         self.assertIn("成环", str(caught.exception))
 
     def test_oracle_import_alias_conflict_fails(self) -> None:
-        raw = (f"corespec import {IMPORT_SPEC_A} {IMPORT_MACHINE_A} as Duplicate\n"
-               f"corespec import {IMPORT_SPEC_B} {IMPORT_MACHINE_B} as Duplicate\n")
-        with self.assertRaises(barrier.CorespecImportError) as caught:
+        for alias in ("Duplicate", "DUPLICATE"):
+            raw = (f"corespec import {IMPORT_SPEC_A} {IMPORT_MACHINE_A} as Duplicate\n"
+                   f"corespec import {IMPORT_SPEC_B} {IMPORT_MACHINE_B} as {alias}\n")
+            with self.subTest(alias=alias), self.assertRaisesRegex(barrier.CorespecImportError, alias):
+                barrier.resolve_corespec_imports(raw, stack=("fixture/root",), module_name="Oracle")
+
+    def test_import_rejects_names_of_files_used_by_the_compiler(self) -> None:
+        for module, aliases in (
+            ("Oracle", ("Oracle", "ORACLE", "Main", "SpecOracle", "Aux")),
+            ("Semantics", ("Semantics", "Labels", "Main", "SpecDriver")),
+        ):
+            for alias in aliases:
+                raw = f"corespec import {IMPORT_SPEC_A} {IMPORT_MACHINE_A} as {alias}\n"
+                with self.subTest(module=module, alias=alias), self.assertRaisesRegex(
+                    barrier.CorespecImportError, f"别名 {alias} 与固定模块或保留文件名冲突"
+                ):
+                    barrier.resolve_corespec_imports(raw, stack=("fixture/root",), module_name=module)
+
+    def test_oracle_transitive_import_rejects_root_module_alias(self) -> None:
+        root_spec = self.root / "docs" / "specs" / IMPORT_SPEC_A / "spec.md"
+        root_spec.write_text(oracle_block(
+            IMPORT_MACHINE_A, "module Oracle where\n"
+            f"corespec import {IMPORT_SPEC_B} {IMPORT_MACHINE_B} as Oracle\n"), encoding="utf-8")
+        raw = f"corespec import {IMPORT_SPEC_A} {IMPORT_MACHINE_A} as ModelA\n"
+        with self.assertRaisesRegex(barrier.CorespecImportError, "别名 Oracle"):
             barrier.resolve_corespec_imports(raw, stack=("fixture/root",), module_name="Oracle")
-        self.assertIn("Duplicate", str(caught.exception))
 
     def test_oracle_import_missing_spec_fails(self) -> None:
         raw = "corespec import no-such-spec-xyz machine as X\n"
@@ -416,9 +450,9 @@ class OracleCliTest(unittest.TestCase):
         * 不使用其他报告作为计数来源。
         """
         cases = (
-            ("witness>0", (3, "WITNESS DEFERRED 2 (judged by tracecheck)\nSTRICT no\n"), 3),
-            ("witness==0-skip-not-strict-pass", (3, "WITNESS DEFERRED 0 (judged by tracecheck)\nSTRICT no\n"), 3),
-            ("no-marker-fail-closed", (0, DEFAULT_GRAPH), 3),
+            ("witness>0", (3, GRAPH_NEUTRAL), 3),
+            ("witness==0-skip-not-strict-pass", (0, DEFAULT_GRAPH), 3),
+            ("no-marker-fail-closed", (0, DEFAULT_GRAPH.replace("WITNESS DEFERRED 0\n", "")), 3),
         )
         for label, graph, expect in cases:
             with self.subTest(case=label):
@@ -441,8 +475,7 @@ class OracleCliTest(unittest.TestCase):
         仍走驱动，不因 requiredWitnesses=0 而跳过。
         """
         spec_dir = self.make_spec(("a",))
-        stub = DriverStub(graph=(3, "WITNESS DEFERRED 0 (judged by tracecheck)\nSTRICT no\n"),
-                          review=(0, ""))
+        stub = DriverStub(review=(0, ""))
         rc, out = self.run_cli([str(spec_dir), "--oracle"], stub)
         self.assertEqual(rc, 0, out)
         self.assertEqual(len(stub.tracecheck_inputs()), 1, out)
@@ -471,13 +504,23 @@ class OracleCliTest(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertEqual(stub.tracecheck_inputs(), [""], out)
 
+    def test_oracle_cli_invalid_utf8_is_a_trace_failure(self) -> None:
+        spec_dir = self.make_spec(("a",))
+        (spec_dir / "traces" / "a.oracle").write_bytes(b"\xff")
+        stub = DriverStub()
+        rc, out = self.run_cli([str(spec_dir), "--oracle"], stub)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("[FAIL] trace-encoding", out)
+        self.assertEqual(stub.tracecheck_inputs(), [], out)
+
     def test_oracle_cli_maps_driver_exit_codes(self) -> None:
         """驱动退出码契约 §4.4：1→屏障 2（用法错）、2→屏障 1、3→屏障 3、124→屏障 1。"""
         for label, kwargs, expect in (
             ("usage-1", {"graph": (1, "")}, 2),
             ("fail-2", {"graph": (2, "FAIL invariant violation\n")}, 1),
             ("unverified-3", {"tracecheck": (3, "UNVERIFIED Foo required-path-unreached\n")}, 3),
-            ("timeout-124", {"graph": (124, "")}, 1),
+            ("timeout-124", {"graph": (124, "WARN partial\n")}, 1),
+            ("start-failed-127", {"tracecheck": (127, "UNVERIFIED partial\n")}, 1),
         ):
             with self.subTest(case=label):
                 spec_dir = self.make_spec(("a",))
@@ -495,6 +538,17 @@ class OracleCliTest(unittest.TestCase):
         warned = DriverStub(graph=(3, "WARN coverage-partial\nSTRICT no\n"), review=(0, ""))
         rc, out = self.run_cli([str(spec_dir), "--oracle"], warned)
         self.assertEqual(rc, 3, out)
+
+    def test_oracle_cli_unexplained_graph_exit_3_stays_unverified(self) -> None:
+        spec_dir = self.make_spec(("a",))
+        for graph_out in ("", "STRICT no\n", "WITNESS DEFERRED 0\nSTRICT no\n",
+                          "WITNESS DEFERRED 2\n", "NOTE WITNESS DEFERRED 2\nSTRICT no\n",
+                          "WITNESS DEFERRED 2\nWITNESS DEFERRED 1\nSTRICT no\n",
+                          "WITNESS DEFERRED 2\nWARN pending\nSTRICT no\n"):
+            with self.subTest(graph_out=graph_out):
+                stub = DriverStub(graph=(3, graph_out), review=(0, ""))
+                rc, out = self.run_cli([str(spec_dir), "--oracle"], stub)
+                self.assertEqual(rc, 3, out)
 
     def test_oracle_cli_empty_driver_output_is_fail(self) -> None:
         """驱动退出 0 但输出为空：失败闭合（退 1），不得当通过。"""
@@ -529,6 +583,15 @@ class OracleCliTest(unittest.TestCase):
         stub = DriverStub(review=DEFAULT_REVIEW)
         rc, out = self.run_cli([str(spec_dir), "--oracle"], stub)
         self.assertEqual(rc, 3, out)
+
+    def test_oracle_cli_review_failure_takes_precedence_over_unverified(self) -> None:
+        spec_dir = self.make_spec(("a",), traces=False)
+        for review_status in ((1, "[FAIL] 评审存在未闭环阻断项\n"), (124, "[UNVERIFIED] partial\n")):
+            with self.subTest(review_status=review_status):
+                stub = DriverStub(review=review_status)
+                rc, out = self.run_cli([str(spec_dir), "--oracle"], stub)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("[FAIL] ORACLE 评审门失败", out)
 
     def test_oracle_cli_routes_only_owning_corpus(self) -> None:
         """跨机语料不得混装：每台机器的驱动实例只收到自己的 traces/<machine>.oracle。

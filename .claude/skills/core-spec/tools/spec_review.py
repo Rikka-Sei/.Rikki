@@ -7,12 +7,12 @@
 有未闭环的阻断项）。
 
 与 AI 的配合方式（可选、外部进行）：
-  1. --emit    生成评审材料（设计图 + 嵌入语义 + 标签 + 检查清单）→ reviews/<name>.prompt.md
-  2. 由 AI 或人工依该材料评审，产出 findings 文本
-  3. --record <findings>   写入评审留档 reviews/<name>.review.md（含语义哈希）
-  4. --check   门：留档存在、哈希与当前语义/标签一致、无未闭环 BLOCKING 项
+  1. --emit    生成评审材料（设计图、嵌入语义、标签、传递依赖、检查清单）
+  2. 由 AI 或人工依该材料评审，findings 首行保留材料中的 hash: <哈希>，后续写结论
+  3. --record <findings>   核对所审哈希，写入非空评审结论
+  4. --check   核对留档结论、当前哈希及未闭环 BLOCKING 项
 
-设计图、语义或标签一经变更，哈希变化 → 旧评审失效 → 门变红，强制重新评审。
+设计图、语义、标签或传递依赖变更后，需评审新材料。旧版哈希留档也须重新评审。
 
 用法：
   python spec_review.py <spec-dir> --emit
@@ -20,28 +20,25 @@
   python spec_review.py <spec-dir> --check
   python spec_review.py <spec-dir> --oracle --emit|--check|--record …   # 新代 ORACLE 机器
 
-新代（``--oracle``）：哈希对象是 ``ORACLE:<name>`` + ```ORACLE-LABEL:<name>```` +
-```ORACLE-ERRMAP:<name>````（+ 设计图景），与旧代 ``SEMANTICS``/``LABEL`` 互不失效；
-留档名带 ``.oracle`` 段（``reviews/<name>.oracle.prompt.md`` / ``<name>.oracle.review.md``），
-与旧代文件互不覆盖。本工具**只**做机械校验：不自动写留档、不自动判「无阻断」、
-不伪新鲜哈希——findings 必须由外部评审产出并经 ``--record`` 写入。
+新代（``--oracle``）使用 ORACLE 模型、标签、错误身份映射和同代依赖。
+留档名带 ``.oracle`` 段（``reviews/<name>.oracle.prompt.md`` / ``<name>.oracle.review.md``）。
 """
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime
 import hashlib
+import json
 import pathlib
 import re
 import sys
 
-SKILL_TOOLS = pathlib.Path(__file__).resolve().parent
-REPO_ROOT = SKILL_TOOLS.parents[3]
+import spec_barrier
 
-sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-
+REPO_ROOT = spec_barrier.REPO_ROOT
 BLOCKING_PREFIX = "BLOCKING:"
+REVIEW_HASH_VERSION = 2
 
 
 def fail(msg: str) -> int:
@@ -49,55 +46,76 @@ def fail(msg: str) -> int:
     return 1
 
 
-def norm_eol(text: str) -> str:
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+def machine_blocks(spec_text: str, generation: str) -> dict[str, str]:
+    if generation == "Oracle":
+        return dict(spec_barrier.extract_oracles(spec_text))
+    blocks = spec_barrier.extract_semantics(spec_text)
+    machines = dict(blocks)
+    if len(machines) != len(blocks):
+        raise ValueError("SEMANTICS 机器名重复，无法关联单台机器的评审留档")
+    return machines
 
 
-def extract_blocks(spec_text: str, kind: str) -> list[tuple[str, str]]:
-    """SEMANTICS/ORACLE 用注释标记 + haskell 围栏；其余用 ```KIND:<name> 围栏。
-
-    旧代 ``SEMANTICS`` / ``LABEL`` 与旧 ``ORACLE:``/``ORACLE-LABEL:``/``ORACLE-ERRMAP:``
-    互不吞并（前缀不同，各自独立匹配）。
-    """
-    if kind == "SEMANTICS":
-        pattern = re.compile(
-            r"<!--\s*SEMANTICS:(\S+)\s+BEGIN\s*-->\s*\n```haskell\n(.*?)```", re.DOTALL)
-    elif kind == "ORACLE":
-        pattern = re.compile(
-            r"<!--\s*ORACLE:(\S+)\s+BEGIN\s*-->\s*\n```haskell\n(.*?)```", re.DOTALL)
-    elif kind == "ORACLE-LABELS":
-        pattern = re.compile(r"```ORACLE-LABEL:(\S+)\n(.*?)\n```", re.DOTALL)
-    elif kind == "ORACLE-ERRMAP":
-        pattern = re.compile(r"```ORACLE-ERRMAP:(\S+)\n(.*?)\n```", re.DOTALL)
-    else:
-        pattern = re.compile(r"```LABEL:(\S+)\n(.*?)\n```", re.DOTALL)
-    return [(m.group(1), m.group(2)) for m in pattern.finditer(spec_text)]
+_MARKDOWN_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_MARKDOWN_SECTION = re.compile(r"^ {0,3}#{1,3}(?:[ \t]|$)")
+_DESIGN_HEADING = re.compile(r"^ {0,3}###[ \t]+1\.0[ \t]+设计图景[ \t]*$")
 
 
 def design_view(spec_text: str) -> str:
-    """只提取 1.0 设计图景；存量未补图时保持原评审哈希。"""
-    match = re.search(r"^### 1\.0 设计图景\s*$\n(.*?)(?=^#{1,3} |\Z)",
-                      norm_eol(spec_text), re.MULTILINE | re.DOTALL)
-    return match.group(1).strip() if match else ""
+    """按围栏外的标题定位设计章节，保留该章节的原文。"""
+    offset = 0
+    start = None
+    fence = ""
+    for line in spec_text.splitlines(keepends=True):
+        text = line.rstrip("\r\n")
+        marker = _MARKDOWN_FENCE.match(text)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip(" \t"):
+                fence = ""
+        elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            fence = marker[1]
+        elif start is not None and _MARKDOWN_SECTION.match(text):
+            return spec_text[start:offset]
+        elif start is None and _DESIGN_HEADING.match(text):
+            start = offset + len(line)
+        offset += len(line)
+    return spec_text[start:] if start is not None else ""
+
+
+@dataclasses.dataclass
+class ReviewMaterial:
+    name: str
+    generation: str
+    design: str
+    model: str
+    labels: dict[str, list[tuple[str, str]]]
+    errmap: list[tuple[str, str]]
+    imports: list[tuple[str, str]]
+
+    def fingerprint(self) -> str:
+        payload = json.dumps([REVIEW_HASH_VERSION, dataclasses.asdict(self)], sort_keys=True)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def review_material(spec_text: str, spec_name: str, name: str, code: str,
+                    generation: str) -> ReviewMaterial:
+    stack = (f"{spec_name}/{name}",) if spec_name else ()
+    _, imports = spec_barrier.resolve_corespec_imports(
+        code, stack=stack, module_name=generation)
+    if generation == "Oracle":
+        labels = spec_barrier.extract_oracle_labels(spec_text, name)
+        errmap = spec_barrier.extract_errmap(spec_text, name)
+    else:
+        labels = spec_barrier.extract_labels(spec_text, name)
+        errmap = []
+    return ReviewMaterial(name, generation, design_view(spec_text), code, labels, errmap, imports)
 
 
 def machine_hash(spec_text: str, name: str, generation: str = "Semantics") -> str:
-    """单台预言机的评审哈希。一个 spec 多台机器时，改一台不得使另一台的留档过期。
-
-    ``generation="Oracle"`` 只哈希新代围栏（``ORACLE`` + ``ORACLE-LABEL`` + ``ORACLE-ERRMAP``）：
-    改旧代 ``SEMANTICS``/``LABEL`` 不得使 ORACLE 留档过期，反之亦然。缺省（旧代）逐字不变。
-    """
-    kinds = ("ORACLE", "ORACLE-LABELS", "ORACLE-ERRMAP") if generation == "Oracle" \
-        else ("SEMANTICS", "LABELS")
-    parts = []
-    for kind in kinds:
-        for block_name, body in extract_blocks(spec_text, kind):
-            if block_name == name:
-                parts.append(f"{kind}:{block_name}:{norm_eol(body).strip()}")
-    view = design_view(spec_text)
-    if view:
-        parts.insert(0, f"DESIGN:{view}")
-    return hashlib.sha256("\n---\n".join(parts).encode("utf-8")).hexdigest()[:16]
+    """计算指定代、指定机器的评审哈希。"""
+    spec_text = spec_barrier.norm_eol(spec_text)
+    code = machine_blocks(spec_text, generation)[name]
+    return review_material(spec_text, "", name, code, generation).fingerprint()
 
 
 def load_review(path: pathlib.Path) -> dict | None:
@@ -115,39 +133,41 @@ def load_review(path: pathlib.Path) -> dict | None:
 
 def cmd_emit(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, oracle: bool = False) -> int:
     spec_md = spec_dir / "spec.md"
-    spec_text = norm_eol(spec_md.read_text(encoding="utf-8"))
+    spec_text = spec_md.read_text(encoding="utf-8")
+    generation = "Oracle" if oracle else "Semantics"
     machine_kind = "ORACLE" if oracle else "SEMANTICS"
-    label_kind = "ORACLE-LABELS" if oracle else "LABELS"
     suffix = ".oracle" if oracle else ""
-    sem = extract_blocks(spec_text, machine_kind)
-    lab = dict(extract_blocks(spec_text, label_kind))
-    errmap = dict(extract_blocks(spec_text, "ORACLE-ERRMAP")) if oracle else {}
-    if not sem:
+    machines = machine_blocks(spec_text, generation)
+    if not machines:
         return fail(f"{spec_md} 无 {machine_kind} 块")
-    reviews_dir.mkdir(parents=True, exist_ok=True)
-    for name, code in sem:
-        h = machine_hash(spec_text, name, "Oracle" if oracle else "Semantics")
+    for name, code in machines.items():
+        material = review_material(spec_text, spec_dir.name, name, code, generation)
+        h = material.fingerprint()
         out = reviews_dir / f"{name}{suffix}.prompt.md"
-        view = design_view(spec_text)
-        title = (f"# 评审材料：{name}（Oracle 语义哈希 {h}）" if oracle
-                 else f"# 评审材料：{name}（语义哈希 {h}）")
-        body = [title, ""]
-        if view:
-            body += ["## 待评审的设计图景", "", "```text", view, "```", ""]
+        body = [f"# 评审材料：{name}（{generation}）", ""]
+        if material.design.strip():
+            longest_run = max((len(run) for run in re.findall(r"`+", material.design)), default=0)
+            fence = "`" * max(3, longest_run + 1)
+            body += ["## 待评审的设计图景", "", f"{fence}text", material.design.rstrip("\n"), fence, ""]
         else:
             body += ["## 设计图景缺失（存量规格待迁移；不得据此宣称 G0 通过）", ""]
-        body += [
-            "## 待评审的嵌入语义", "", "```haskell", code.strip(), "```", "",
-            "## 待评审的标签", "",
-        ]
-        if name in lab:
-            body += ["```", lab[name].strip(), "```", ""]
+        body += ["## 待评审的嵌入语义", "", "```haskell", material.model.rstrip("\n"), "```", ""]
+        if material.imports:
+            body += ["## 编译使用的直接和传递依赖", ""]
+            for alias, module_code in material.imports:
+                body += [f"### {alias}", "", "```haskell", module_code.rstrip("\n"), "```", ""]
+        body += ["## 待评审的标签", ""]
+        label_lines = [f"{kind} {token} = {label}"
+                       for kind, entries in material.labels.items()
+                       for token, label in entries]
+        if label_lines:
+            body += ["```", *label_lines, "```", ""]
         else:
-            body += ["（无标签块）", ""]
+            body += ["（无标签）", ""]
         if oracle:
             body += ["## 待评审的原始错误身份映射（ORACLE-ERRMAP）", ""]
-            if name in errmap:
-                body += ["```", errmap[name].strip(), "```", ""]
+            if material.errmap:
+                body += ["```", *(f"raw {raw} = {err}" for raw, err in material.errmap), "```", ""]
             else:
                 body += ["（无 ERRMAP 块；驱动未收录的原始身份即 unmapped-error）", ""]
         checklist = [
@@ -169,13 +189,14 @@ def cmd_emit(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, oracle: bool = F
         body += checklist + [
             "",
             "## 输出格式", "",
+            f"- findings 首行照录 `hash: {h}`。",
             "- 逐条结论（引用标签名与语义依据）；",
             f"- 存在必须修复的问题时，每条以 `{BLOCKING_PREFIX} <问题>` 单起一行；",
             "- 无阻断问题时不必写 BLOCKING 行。", "",
         ]
-        out.write_text("\n".join(body), encoding="utf-8", newline="\n")
+        spec_barrier.atomic_write_text(out, "\n".join(body))
         print(f"[EMIT] 评审材料已写出：{out}")
-        print(f"[EMIT] {name} 语义哈希：{h}")
+        print(f"[EMIT] {name} 评审哈希：{h}")
         print("[EMIT] 注意：本工具只生成材料；**不**自动写留档、**不**自动判「无阻断」。")
     print(f"[EMIT] 评审后：python {pathlib.Path(__file__).name} {spec_dir}"
           + (" --oracle" if oracle else "") + " --name <机器名> --record <findings.md>")
@@ -185,65 +206,85 @@ def cmd_emit(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, oracle: bool = F
 def cmd_record(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, findings: pathlib.Path,
                model: str, name: str, oracle: bool = False) -> int:
     spec_md = spec_dir / "spec.md"
-    spec_text = norm_eol(spec_md.read_text(encoding="utf-8"))
+    spec_text = spec_md.read_text(encoding="utf-8")
+    generation = "Oracle" if oracle else "Semantics"
     machine_kind = "ORACLE" if oracle else "SEMANTICS"
     suffix = ".oracle" if oracle else ""
-    sem = extract_blocks(spec_text, machine_kind)
-    if not sem:
+    machines = machine_blocks(spec_text, generation)
+    if not machines:
         return fail(f"{spec_md} 无 {machine_kind} 块")
-    names = [n for n, _ in sem]
     if not name:
-        if len(names) != 1:
-            return fail(f"多台预言机必须指定 --name，已有：{', '.join(names)}")
-        name = names[0]
-    if name not in names:
-        return fail(f"没有 {machine_kind}:{name}（已有：{', '.join(names)}）")
+        if len(machines) != 1:
+            return fail(f"多台预言机必须指定 --name，已有：{', '.join(machines)}")
+        name = next(iter(machines))
+    if name not in machines:
+        return fail(f"没有 {machine_kind}:{name}（已有：{', '.join(machines)}）")
     if not findings.is_file():
         return fail(f"findings 文件不存在：{findings}")
-    # 留档只由外部 findings 文本构成：本工具**不**自动生成"无阻断"结论，也不伪新鲜哈希。
-    h = machine_hash(spec_text, name, "Oracle" if oracle else "Semantics")
-    body = norm_eol(findings.read_text(encoding="utf-8")).strip()
-    reviews_dir.mkdir(parents=True, exist_ok=True)
+    header, _, body = findings.read_text(encoding="utf-8").partition("\n")
+    reviewed = re.fullmatch(r"hash: ([0-9a-f]{16})", header)
+    if reviewed is None:
+        return fail("findings 首行须填写所审材料的 hash: <哈希>")
+    body = body.strip()
+    if not body:
+        return fail("findings 缺少评审结论")
+    material = review_material(spec_text, spec_dir.name, name, machines[name], generation)
+    h = material.fingerprint()
+    if reviewed[1] != h:
+        return fail(f"findings 哈希已过期或来自其他机器（所审 {reviewed[1]}，当前 {h}），"
+                    "请重新 --emit 并评审")
     out = reviews_dir / f"{name}{suffix}.review.md"
     head_lines = [f"name: {name}"]
     if oracle:
         head_lines.append("generation: Oracle")
     head_lines += [
-        f"hash: {h}",
+        f"hash: {reviewed[1]}",
         f"model: {model or '(未标注)'}",
         f"date: {datetime.date.today().isoformat()}",
     ]
     head = "\n".join(head_lines)
-    out.write_text(head + "\n---\n" + body + "\n", encoding="utf-8", newline="\n")
+    spec_barrier.atomic_write_text(out, head + "\n---\n" + body + "\n")
     print(f"[RECORD] 评审留档已写出：{out}（哈希 {h}）")
     return 0
 
 
 def cmd_check(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, oracle: bool = False) -> int:
     spec_md = spec_dir / "spec.md"
-    spec_text = norm_eol(spec_md.read_text(encoding="utf-8"))
+    spec_text = spec_md.read_text(encoding="utf-8")
+    generation = "Oracle" if oracle else "Semantics"
     machine_kind = "ORACLE" if oracle else "SEMANTICS"
     suffix = ".oracle" if oracle else ""
-    sem = extract_blocks(spec_text, machine_kind)
-    if not sem:
+    machines = machine_blocks(spec_text, generation)
+    if not machines:
         return fail(f"{spec_md} 无 {machine_kind} 块")
-    for name, _ in sem:
-        h = machine_hash(spec_text, name, "Oracle" if oracle else "Semantics")
+    unverified = False
+    for name, code in machines.items():
         review = load_review(reviews_dir / f"{name}{suffix}.review.md")
         if review is None:
-            return fail(f"评审门失败：缺少评审留档 reviews/{name}{suffix}.review.md；"
-                        f"先 --emit 生成材料、评审后 --name {name} --record 写入")
-        if review.get("hash") != h:
-            return fail(f"评审门失败：{name} 设计图/语义/标签已变更（当前哈希 {h}，留档 {review.get('hash')}）；"
-                        f"需重新评审并 --record")
-        blocking = [ln.strip() for ln in review.get("body", "").splitlines()
-                    if ln.strip().startswith(BLOCKING_PREFIX)]
-        if blocking:
-            for ln in blocking:
-                print(f"  阻断项: {ln}", file=sys.stderr)
-            return fail(f"评审门失败：{name} 存在 {len(blocking)} 条未闭环阻断项")
-        print(f"[PASS] 评审门 {name}（留档新鲜，哈希 {h}，无阻断项）")
-    return 0
+            pending = (f"缺少评审留档 reviews/{name}{suffix}.review.md，"
+                       f"先 --emit 生成材料、评审后 --name {name} --record 写入")
+        else:
+            if not review["body"].strip():
+                return fail(f"评审门失败：{name} 缺少评审结论")
+            recorded_hash = review.get("hash", "")
+            if not re.fullmatch(r"[0-9a-f]{16}", recorded_hash):
+                return fail(f"评审门失败：{name} 留档哈希格式无效")
+            h = review_material(spec_text, spec_dir.name, name, code, generation).fingerprint()
+            if recorded_hash == h:
+                blocking = [ln.strip() for ln in review["body"].splitlines()
+                            if ln.strip().startswith(BLOCKING_PREFIX)]
+                if blocking:
+                    for ln in blocking:
+                        print(f"  阻断项: {ln}", file=sys.stderr)
+                    return fail(f"评审门失败：{name} 存在 {len(blocking)} 条未闭环阻断项")
+                print(f"[PASS] 评审门 {name}（留档新鲜，哈希 {h}，无阻断项）")
+                continue
+            pending = f"{name} 留档哈希过期（当前 {h}，留档 {recorded_hash}），请重新 --emit 并评审"
+        if not oracle:
+            return fail(f"评审门失败：{pending}")
+        print(f"[UNVERIFIED] ORACLE 评审门：{pending}", file=sys.stderr)
+        unverified = True
+    return spec_barrier.ORACLE_UNVERIFIED_RC if unverified else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -251,13 +292,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("spec_dir")
     g = parser.add_mutually_exclusive_group(required=True)
     g.add_argument("--emit", action="store_true", help="生成评审材料")
-    g.add_argument("--record", metavar="FINDINGS", help="写入评审留档")
+    g.add_argument("--record", metavar="FINDINGS", help="核对 findings 首行的所审哈希并留档")
     g.add_argument("--check", action="store_true", help="门：校验留档新鲜且无阻断项")
     parser.add_argument("--model", default="", help="评审所用模型名（写入留档）")
     parser.add_argument("--name", default="", help="要写入留档的预言机名；多台时必填")
     parser.add_argument("--oracle", action="store_true",
-                        help="按 ORACLE 新代机器判哈希（ORACLE + ORACLE-LABEL + ORACLE-ERRMAP），"
-                             "留档名带 .oracle 段；缺省仍是旧代 SEMANTICS/LABEL，两者互不覆盖")
+                        help="评审 ORACLE 新代机器，留档名带 .oracle 段（默认评审 SEMANTICS）")
     args = parser.parse_args(argv)
 
     spec_dir = (REPO_ROOT / args.spec_dir).resolve()
@@ -265,12 +305,15 @@ def main(argv: list[str] | None = None) -> int:
     if not (spec_dir / "spec.md").is_file():
         return fail(f"spec.md 不存在：{spec_dir / 'spec.md'}")
 
-    if args.emit:
-        return cmd_emit(spec_dir, reviews_dir, args.oracle)
-    if args.check:
-        return cmd_check(spec_dir, reviews_dir, args.oracle)
-    return cmd_record(spec_dir, reviews_dir, pathlib.Path(args.record), args.model, args.name,
-                      args.oracle)
+    try:
+        if args.emit:
+            return cmd_emit(spec_dir, reviews_dir, args.oracle)
+        if args.check:
+            return cmd_check(spec_dir, reviews_dir, args.oracle)
+        return cmd_record(spec_dir, reviews_dir, pathlib.Path(args.record), args.model, args.name,
+                          args.oracle)
+    except (OSError, ValueError, spec_barrier.CorespecImportError) as exc:
+        return fail(str(exc))
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ asserts its observable exit status and output. Fixtures stay outside
 """
 from __future__ import annotations
 import atexit
+import os
 import pathlib
 import re
 import shutil
@@ -167,7 +168,10 @@ phase = mPhase
 
 completion :: Model -> Completion
 completion m = case mPhase m of
-  PStart -> Checkpoint
+  PStart
+    | fixtureMode `elem` [15, 16] -> Terminal
+    | fixtureMode == 17 -> Unfinished
+    | otherwise -> Checkpoint
   PHold -> Checkpoint
   PDone -> Terminal
   PStuck -> Unfinished
@@ -190,6 +194,8 @@ bound :: Bound
 bound
   | fixtureMode == 5 = Bound 12 0
   | fixtureMode == 6 = Bound (-1) 512
+  | fixtureMode `elem` [13, 15, 16, 17] = Bound 0 512
+  | fixtureMode == 14 = Bound 12 1
   | otherwise = Bound 12 512
 
 progress :: [ProgressDecl]
@@ -269,6 +275,7 @@ stuckLate = Observation EvStuckLate obj 1 1 100 0 0 0 0 Nothing Nothing refs NoP
 samples :: [Observation]
 samples
   | fixtureMode == 7 = []
+  | fixtureMode `elem` [16, 17] = [off]
   | fixtureMode == 1 =
       [ noop, hold, holdFlag, newRound, timed, idented, errored, finish, off, stuck, stuckLate ]
   | otherwise =
@@ -388,7 +395,13 @@ raw none = ErrNone
 raw FixtureFail = ErrFixtureFail
 """
 
+ERRMAP_VARIANTS = {
+    "errmap-invalid-target": ERRMAP_FENCE + "raw UnusedIdentity = ErrTypo\n",
+    "errmap-missing-target": "raw none = ErrNone\n",
+}
+
 # variant -> (fixtureMode, 删除的标签, 额外追加的标签行)
+_OUT_OF_PREFIX_LABELS = ("PHold", "PDone", "DHeld", "DDone")
 VARIANTS = {
     "normal": (0, None, None),
     "deadend": (1, None, None),
@@ -397,6 +410,8 @@ VARIANTS = {
     "invfail-late": (4, None, None),
     "labelgap": (0, "PStart", None),
     "labeldangle": (0, None, "detail DStuck = 卡住"),
+    "errmap-invalid-target": (0, None, None),
+    "errmap-missing-target": (0, None, None),
     "boundzero": (5, None, None),
     "boundneg": (6, None, None),
     "nosamples": (7, None, None),
@@ -405,6 +420,11 @@ VARIANTS = {
     "witnessempty": (10, None, None),
     "invfail-ref": (11, None, None),
     "noinvariants": (12, None, None),
+    "depth-prefix": (13, _OUT_OF_PREFIX_LABELS, None),
+    "model-prefix": (14, _OUT_OF_PREFIX_LABELS, None),
+    "boundary-terminal-enabled": (15, None, None),
+    "boundary-terminal": (16, None, None),
+    "boundary-deadend": (17, None, None),
 }
 
 # For each declared property, a registered variant must violate it; normal mode
@@ -457,11 +477,13 @@ def hs_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def labels_module(drop_label: str | None = None, extra_label: str | None = None) -> str:
+def labels_module(drop_label: str | tuple[str, ...] | None = None,
+                  extra_label: str | None = None, *, errmap: str = ERRMAP_FENCE) -> str:
     """从围栏文本机械生成 Driver/Oracle/Labels.hs（含 rawErrors::[(String,String)]）。
 
     值按 Haskell 字符串字面量转义（反斜杠、引号）；extra_label 追加一行标签（用于悬空用例）。
     """
+    dropped = (drop_label,) if isinstance(drop_label, str) else drop_label or ()
     buckets: dict[str, list[str]] = {"state": [], "event": [], "detail": [], "note": []}
     fence = LABEL_FENCE
     if extra_label:
@@ -472,12 +494,12 @@ def labels_module(drop_label: str | None = None, extra_label: str | None = None)
         if len(parts) != 2 or parts[0] not in buckets:
             continue
         kind, name = parts
-        if drop_label is not None and name == drop_label:
+        if name in dropped:
             continue
         buckets[kind].append('("%s","%s")' % (name, hs_escape(val.strip())))
 
     raw: list[str] = []
-    for line in ERRMAP_FENCE.strip().splitlines():
+    for line in errmap.strip().splitlines():
         m = re.match(r"^raw\s+(\S+)\s*=\s*(\S+)$", line.strip())
         if m:
             raw.append('("%s","%s")' % (m.group(1), m.group(2)))
@@ -513,7 +535,8 @@ def _build_driver(variant: str) -> pathlib.Path:
         FIXTURE_ORACLE.replace("__FIXTURE_MODE__", str(mode)), encoding="utf-8", newline="\n"
     )
     (d / "Driver" / "Oracle" / "Labels.hs").write_text(
-        labels_module(drop, extra), encoding="utf-8", newline="\n"
+        labels_module(drop, extra, errmap=ERRMAP_VARIANTS.get(variant, ERRMAP_FENCE)),
+        encoding="utf-8", newline="\n"
     )
     if not DRIVER_MAIN.is_file():
         raise RuntimeError(
@@ -704,6 +727,9 @@ class TracecheckAcceptTests(OracleDriverTestBase):
     def test_legit_checkpoint_execution(self):
         self.expect_accept(legit_checkpoint_trace())
 
+    def test_envelope_accepts_largest_int_generation(self):
+        self.expect_accept(legit_checkpoint_trace(gen=sys.maxsize))
+
     def test_legit_noop_only_execution(self):
         a0 = model()
         corpus = render_trace([rec(1, 1, obs("EvNoop", at=0), a0, a0, "[]")], outcome="checkpoint")
@@ -748,6 +774,20 @@ class TracecheckParseEnvelopeTests(OracleDriverTestBase):
         recs = legit_records()
         recs[1]["gen"] = -1
         self.expect_reject_any(render_trace(recs), ["bad-observation", "envelope-mismatch"])
+
+    def test_envelope_rejects_integers_outside_int_range(self):
+        modulus = 2 * (sys.maxsize + 1)
+        for index, field_index, field in (
+            (0, 2, "gen"), (1, 2, "gen"), (1, 3, "round"), (1, 4, "seq"), (-1, 2, "gen"),
+        ):
+            for out_of_range in (1 + modulus, 1 - modulus):
+                with self.subTest(index=index, field=field, value=out_of_range):
+                    lines = legit_trace().splitlines()
+                    fields = lines[index].split("|")
+                    fields[field_index] = str(out_of_range)
+                    lines[index] = "|".join(fields)
+                    failure = self.expect_reject("\n".join(lines) + "\n", "bad-observation")
+                    self.assertIn(field + " 超出 Int 范围", failure)
 
     def test_seq_must_restart_after_round_change(self):
         """round 变化后 seq 必须重置为 1（作用域是 (machine, object, gen, round)）。"""
@@ -836,6 +876,50 @@ class TracecheckParseEnvelopeTests(OracleDriverTestBase):
         recs = legit_records()
         recs[4]["obs"] = obs("EvErrored", at=1200, raw="NoSuchRaw")  # 不在 ERRMAP
         self.expect_reject(render_trace(recs), "unmapped-error")
+
+
+class TracecheckInputEncodingTests(OracleDriverTestBase):
+    def test_utf8_input_with_ascii_locale(self):
+        identity = "对象"
+        start = model(object_=identity)
+        corpus = render_trace(
+            [rec(1, 1, obs("EvNoop", object_=identity), start, start, object_=identity)],
+            outcome="checkpoint", object_=identity,
+        )
+        exe = _build_driver("normal")
+        proc = subprocess.run(
+            [str(exe), "tracecheck", MACHINE], input=corpus, capture_output=True,
+            encoding="utf-8", env={**os.environ, "LC_ALL": "C"}, timeout=180,
+        )
+        self.assertEqual(proc.returncode, 0, self.out(proc))
+        self.assertRegex(proc.stdout, STRICT_YES)
+
+    def test_invalid_utf8_input_reports_trace_failure(self):
+        exe = _build_driver("normal")
+        proc = subprocess.run(
+            [str(exe), "tracecheck", MACHINE], input=legit_trace().encode("utf-8") + b"\xff",
+            capture_output=True, timeout=180,
+        )
+        output = proc.stdout.decode("utf-8")
+        self.assertEqual(proc.returncode, 2, output + proc.stderr.decode("utf-8", errors="replace"))
+        self.assertIn("FAIL trace-encoding #0", output)
+        self.assertRegex(output, STRICT_NO)
+
+
+class ErrorMapTests(OracleDriverTestBase):
+    def test_invalid_errmap_fails_before_using_any_trace(self):
+        for variant, ctor in (
+            ("errmap-invalid-target", "ErrTypo"),
+            ("errmap-missing-target", "ErrFixtureFail"),
+        ):
+            for args in (["render"], ["graph"], ["tracecheck", MACHINE]):
+                with self.subTest(variant=variant, mode=args[0]):
+                    proc = self.run_driver(*args, variant=variant, stdin_text=legit_checkpoint_trace())
+                    self.assertEqual(proc.returncode, 2, self.out(proc))
+                    failure = self.fail_line(proc.stdout, "invalid-errmap")
+                    self.assertIsNotNone(failure, self.out(proc))
+                    self.assertIn(ctor, failure)
+                    self.assertRegex(proc.stdout, STRICT_NO)
 
 
 # ---------------------------------------------------------------------------
@@ -1064,6 +1148,38 @@ class GraphTests(OracleDriverTestBase):
                 self.assertEqual(proc.returncode, 2, msg="退化 bound 是 FAIL，须退 2。输出：\n" + out)
                 self.assertRegex(out, r"FAIL\s+bound-invalid", msg="须报 bound-invalid。输出：\n" + out)
 
+    def test_initial_checkpoint_needs_a_nonzero_path_within_the_prefix(self):
+        proc = self.run_driver("graph", variant="depth-prefix")
+        out = self.out(proc)
+        self.assertEqual(proc.returncode, 2, out)
+        self.assertIn("FAIL completion-unreachable", out)
+        self.assertIn("CHECKEDPREFIX models=1 transitions=0 cells=9", out)
+        self.assertIn("truncated=yes", out)
+
+        # 构型数达到上限仍可通过一步合法自环到达初始检查点。
+        proc = self.run_driver("graph", variant="model-prefix")
+        out = self.out(proc)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("CHECKEDPREFIX models=1 transitions=1 cells=9", out)
+        self.assertIn("truncated=yes", out)
+
+    def test_graph_checks_boundary_sources_even_when_edges_are_excluded(self):
+        expected = {
+            "boundary-terminal": (0, None),
+            "boundary-terminal-enabled": (2, "FAIL terminal-enabled depth=0"),
+            "boundary-deadend": (2, "FAIL deadend depth=0"),
+        }
+        for variant, (rc, counterexample) in expected.items():
+            with self.subTest(variant=variant):
+                proc = self.run_driver("graph", variant=variant)
+                out = self.out(proc)
+                self.assertEqual(proc.returncode, rc, out)
+                self.assertIn("transitions=0", out)
+                if counterexample:
+                    self.assertIn(counterexample, out)
+                if variant.startswith("boundary-terminal"):
+                    self.assertNotIn("FAIL completion-unreachable", out)
+
     def test_graph_rejects_empty_samples(self):
         """samples 为空时必须 FAIL（无抽象输入可枚举），不得静默 strict pass（常规回归）。"""
         proc = self.run_driver("graph", variant="nosamples")
@@ -1138,6 +1254,17 @@ class GraphTests(OracleDriverTestBase):
 # §2.3 / §9：生成图（视图门，非判定证据）
 # ---------------------------------------------------------------------------
 class RenderTests(OracleDriverTestBase):
+    def test_render_keeps_only_edges_between_models_within_the_prefix(self):
+        for variant, keep_self_loop in (("depth-prefix", False), ("model-prefix", True)):
+            with self.subTest(variant=variant):
+                proc = self.run_driver("render", variant=variant)
+                out = self.out(proc)
+                self.assertEqual(proc.returncode, 0, out)
+                self.assertIn('state "起点" as PStart', out)
+                self.assertEqual("PStart --> PStart" in out, keep_self_loop, out)
+                self.assertNotIn("PHold", out)
+                self.assertNotIn("PDone", out)
+
     def test_render_uses_labels(self):
         proc = self.run_driver("render")
         out = self.out(proc)
@@ -1210,7 +1337,7 @@ class FixtureContractTests(unittest.TestCase):
             self.assertIn(name, blocks, msg="夹具缺类型 %s" % name)
             self.assertIn("deriving (Eq, Ord, Show, Read", blocks[name],
                           msg="%s 缺 Eq, Ord, Show, Read" % name)
-        for name in ("Completion", "FairnessTag", "Ev"):
+        for name in ("Completion", "FairnessTag", "Ev", "Err"):
             self.assertIn("Enum, Bounded", blocks.get(name, ""),
                           msg="%s 缺 Enum, Bounded（标签完整性/穷尽枚举）" % name)
         self.assertNotIn("deriving", blocks.get("ProgressDecl", ""),

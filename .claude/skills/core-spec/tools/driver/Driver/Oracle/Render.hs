@@ -5,7 +5,7 @@
 -- 「同相位、同事件但效果/守卫不同」不会画成同一条无差异的边；
 -- 完整构型只在图门的反例里报告。
 --
--- 名字全集取自可达构型的 phase、samples 的事件、marks 的 detail；
+-- 状态与详情标签取自前缀内构型，事件标签取自 samples；图只画前缀保留的边。
 -- 标签缺失或引用不存在的名字（含 detail 悬空）即报错。
 module Driver.Oracle.Render (labelProblems, renderDiagram) where
 

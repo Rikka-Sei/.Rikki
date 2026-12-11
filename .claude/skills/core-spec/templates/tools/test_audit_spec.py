@@ -18,6 +18,7 @@ import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 AUDIT = HERE / "audit_spec.py"
+BARRIERS = HERE / "barriers.py"
 
 VALID_SPEC = """# 示例系统 — 权威规格（Spec）
 
@@ -74,6 +75,9 @@ python tools/audit_spec.py
 """
 
 
+AUTHORITATIVE_SPEC = VALID_SPEC.replace("**状态:** Draft", "**状态:** Authoritative")
+
+
 def _base_manifest() -> dict:
     return {
         "spec_file": "spec.md",
@@ -122,8 +126,9 @@ def _write_fixture(tmp: pathlib.Path, spec_text: str, manifest: dict,
     return manifest_path
 
 
-def _run(tmp: pathlib.Path, manifest_path: pathlib.Path) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, str(AUDIT), str(manifest_path)],
+def _run(tmp: pathlib.Path, manifest_path: pathlib.Path,
+         script: pathlib.Path = AUDIT) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(script), str(manifest_path)],
                           cwd=tmp, capture_output=True, text=True, check=False)
 
 
@@ -236,10 +241,46 @@ class AuditTemplateSelfTest(unittest.TestCase):
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
     def test_duplicate_requirement_fails(self):
-        spec = VALID_SPEC.replace("REQ-001 示例需求。", "REQ-001 A。REQ-001 B。")
+        spec = VALID_SPEC.replace("REQ-001 示例需求。", "- REQ-001 需求 A\n- REQ-001 需求 B")
         with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("需求 ID 重复定义: REQ-001", completed.stdout)
+
+    def test_requirement_can_be_referenced_in_acceptance_criteria(self):
+        spec = VALID_SPEC.replace("AC-001 验收。", "AC-001 验收 §4 的 REQ-001，并关联 REQ-001 的测试。")
+        with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+            completed = _run(tmp, manifest_path)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+    def test_requirement_reference_does_not_count_as_definition(self):
+        spec = VALID_SPEC.replace("REQ-001 示例需求。", "参见 REQ-001。")
+        spec = spec.replace("AC-001 验收。", "AC-001 验收 REQ-001。")
+        with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+            completed = _run(tmp, manifest_path)
+        self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("需求 ID 至少定义 1 个，实际 0 个", completed.stdout)
+        self.assertIn("引用未定义需求 ID: REQ-001", completed.stdout)
+
+    def test_dangling_requirement_reference_fails(self):
+        spec = VALID_SPEC.replace("AC-001 验收。", "AC-001 验收 REQ-001 和 REQ-002。")
+        with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+            completed = _run(tmp, manifest_path)
+        self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("引用未定义需求 ID: REQ-002", completed.stdout)
+
+    def test_requirement_definition_supports_markdown_and_configured_prefix(self):
+        manifest = _base_manifest()
+        manifest.update(requirement_prefix="FR-", min_requirements=3)
+        spec = VALID_SPEC.replace(
+            "REQ-001 示例需求。",
+            "- **FR-01** 提交请求\n"
+            "### 4.1 FR-02 返回结果\n"
+            "| 需求 | 行为 |\n| --- | --- |\n| `FR-03` | 检查输入 |",
+        ).replace("AC-001 验收。", "AC-001 验收 FR-01、FR-02 和 FR-03。")
+        with self._fixture(spec_text=spec, manifest=manifest) as (_, tmp, manifest_path):
+            completed = _run(tmp, manifest_path)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
     def test_obsolete_term_in_spec_fails(self):
         manifest = _base_manifest()
@@ -333,19 +374,44 @@ class AuditTemplateSelfTest(unittest.TestCase):
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
     def test_authoritative_missing_anchor_fails(self):
-        manifest = _base_manifest()
-        manifest["spec_status"] = "authoritative"
-        manifest["test_anchors"] = [{
+        manifest = self._authoritative_anchor_manifest({
             "name": "TestContractAnchor",
             "source_globs": ["src/**/*_test.go"],
-            "required": True,
-        }]
-        with self._fixture(manifest=manifest) as (_, tmp, manifest_path):
-            completed = _run(tmp, manifest_path)
-        self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        })
+        with self._fixture(spec_text=AUTHORITATIVE_SPEC, manifest=manifest) as (_, tmp, manifest_path):
+            for script in (AUDIT, BARRIERS):
+                with self.subTest(script=script.name):
+                    completed = _run(tmp, manifest_path, script)
+                    self.assertNotEqual(completed.returncode, 0)
+                    self.assertIn("测试锚点 TestContractAnchor", completed.stdout + completed.stderr)
+
+    def test_body_and_manifest_status_must_match(self):
+        for spec_text, spec_status in ((AUTHORITATIVE_SPEC, "draft"), (VALID_SPEC, "authoritative")):
+            manifest = _base_manifest()
+            manifest["spec_status"] = spec_status
+            with self._fixture(spec_text=spec_text, manifest=manifest) as (_, tmp, manifest_path):
+                for script in (AUDIT, BARRIERS):
+                    with self.subTest(script=script.name, spec_status=spec_status):
+                        completed = _run(tmp, manifest_path, script)
+                        self.assertNotEqual(completed.returncode, 0)
+                        self.assertIn("不一致", completed.stdout + completed.stderr)
+
+    def test_authoritative_requires_barrier_and_required_anchor(self):
+        manifest = _base_manifest()
+        manifest["spec_status"] = "authoritative"
+        for anchors in ([], [{"name": "TestOptional", "source_globs": ["*_test.go"], "required": False}]):
+            manifest["test_anchors"] = anchors
+            with self._fixture(spec_text=AUTHORITATIVE_SPEC, manifest=manifest) as (_, tmp, manifest_path):
+                for script in (AUDIT, BARRIERS):
+                    with self.subTest(script=script.name, anchors=anchors):
+                        completed = _run(tmp, manifest_path, script)
+                        self.assertNotEqual(completed.returncode, 0)
+                        output = completed.stdout + completed.stderr
+                        self.assertIn("必须声明至少一个必需测试锚点", output)
+                        self.assertIn("必须声明至少一条验收屏障命令", output)
 
     # ---- Go/Rust 测试锚点扫描 ----
-    # 锚点扫描支持 Go 的 `func 名称(` 与 Rust 的 `#[test] fn 名称(`；
+    # 锚点扫描支持 Go 的测试入口与 Rust 的 `#[test] fn 名称(`；
     # 注释/字符串里的名字不是真实测试函数。
 
     def _authoritative_anchor_manifest(self, *anchors: dict) -> dict:
@@ -353,6 +419,7 @@ class AuditTemplateSelfTest(unittest.TestCase):
         manifest = _base_manifest()
         manifest["spec_status"] = "authoritative"
         manifest["test_anchors"] = list(anchors)
+        manifest["barriers"] = [{"name": "运行夹具", "command": [sys.executable, "-c", "pass"]}]
         return manifest
 
     def test_rust_test_fn_anchor_is_recognized(self):
@@ -371,7 +438,7 @@ class AuditTemplateSelfTest(unittest.TestCase):
             "    }\n"
             "}\n"
         )}
-        with self._fixture(manifest=manifest, files=files) as (_, tmp, manifest_path):
+        with self._fixture(spec_text=AUTHORITATIVE_SPEC, manifest=manifest, files=files) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
@@ -383,7 +450,7 @@ class AuditTemplateSelfTest(unittest.TestCase):
             "required": True,
         })
         files = {"src/module.rs": "pub fn helper() {}\n"}
-        with self._fixture(manifest=manifest, files=files) as (_, tmp, manifest_path):
+        with self._fixture(spec_text=AUTHORITATIVE_SPEC, manifest=manifest, files=files) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
@@ -399,7 +466,7 @@ class AuditTemplateSelfTest(unittest.TestCase):
             "/// #[test] fn rust_anchor_in_comment() {}\n"
             "pub fn helper() {}\n"
         )}
-        with self._fixture(manifest=manifest, files=files) as (_, tmp, manifest_path):
+        with self._fixture(spec_text=AUTHORITATIVE_SPEC, manifest=manifest, files=files) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertIn("rust_anchor_in_comment", completed.stdout + completed.stderr)
@@ -416,7 +483,7 @@ class AuditTemplateSelfTest(unittest.TestCase):
             "    \"#[test] fn rust_anchor_in_string() {}\"\n"
             "}\n"
         )}
-        with self._fixture(manifest=manifest, files=files) as (_, tmp, manifest_path):
+        with self._fixture(spec_text=AUTHORITATIVE_SPEC, manifest=manifest, files=files) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertIn("rust_anchor_in_string", completed.stdout + completed.stderr)
@@ -433,7 +500,7 @@ class AuditTemplateSelfTest(unittest.TestCase):
             "    r#\"#[test] fn rust_anchor_in_raw_string() {}\"#\n"
             "}\n"
         )}
-        with self._fixture(manifest=manifest, files=files) as (_, tmp, manifest_path):
+        with self._fixture(spec_text=AUTHORITATIVE_SPEC, manifest=manifest, files=files) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertIn("rust_anchor_in_raw_string", completed.stdout + completed.stderr)
@@ -450,7 +517,7 @@ class AuditTemplateSelfTest(unittest.TestCase):
             "#[test] fn rust_anchor_in_block_comment() {} */\n"
             "pub fn helper() {}\n"
         )}
-        with self._fixture(manifest=manifest, files=files) as (_, tmp, manifest_path):
+        with self._fixture(spec_text=AUTHORITATIVE_SPEC, manifest=manifest, files=files) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertIn("rust_anchor_in_block_comment", completed.stdout + completed.stderr)
@@ -464,7 +531,7 @@ class AuditTemplateSelfTest(unittest.TestCase):
         files = {"src/module.rs": (
             "macro_rules! unused { () => { #[test] fn rust_anchor_macro_only() {} }; }\n"
         )}
-        with self._fixture(manifest=manifest, files=files) as (_, tmp, manifest_path):
+        with self._fixture(spec_text=AUTHORITATIVE_SPEC, manifest=manifest, files=files) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertIn("rust_anchor_macro_only", completed.stdout + completed.stderr)
@@ -483,13 +550,35 @@ class AuditTemplateSelfTest(unittest.TestCase):
             "\n"
             "func TestGoAnchorStillRecognized(t *testing.T) {}\n"
         )}
-        with self._fixture(manifest=manifest, files=files) as (_, tmp, manifest_path):
+        with self._fixture(spec_text=AUTHORITATIVE_SPEC, manifest=manifest, files=files) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
+    def test_go_anchor_ignores_non_test_declarations(self):
+        manifest = self._authoritative_anchor_manifest({
+            "name": "TestAnchor",
+            "source_globs": ["*.go"],
+        })
+        cases = {
+            "line comment": {"example_test.go": "// func TestAnchor(t *testing.T) {}\n"},
+            "block comment": {"example_test.go": "/*\nfunc TestAnchor(t *testing.T) {}\n*/"},
+            "raw string": {"example_test.go": "var raw = `\nfunc TestAnchor(t *testing.T) {}\n`"},
+            "production file": {"example.go": "func TestAnchor(t *testing.T) {}"},
+            "wrong signature": {"example_test.go": "func TestAnchor() {}"},
+        }
+        for case, files in cases.items():
+            with self.subTest(case=case), self._fixture(
+                spec_text=AUTHORITATIVE_SPEC, manifest=manifest, files=files
+            ) as (_, tmp, manifest_path):
+                completed = _run(tmp, manifest_path)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("测试锚点 TestAnchor", completed.stdout + completed.stderr)
+
     def test_code_contract_drift_fails(self):
-        manifest = _base_manifest()
-        manifest["spec_status"] = "authoritative"
+        manifest = self._authoritative_anchor_manifest({
+            "name": "TestTracker",
+            "source_globs": ["src/*_test.go"],
+        })
         manifest["code_contracts"] = [{
             "id": "tracker-signature",
             "pattern": r"func \(t \*Tracker\) MarkIdentityBound",
@@ -501,10 +590,15 @@ class AuditTemplateSelfTest(unittest.TestCase):
             "pattern": r"MarkIdentityResolved",
             "source_globs": ["src/**/*.go"],
         }]
-        files = {"src/tracker.go": "func (t *Tracker) MarkIdentityResolved() {}\n"}
-        with self._fixture(manifest=manifest, files=files) as (_, tmp, manifest_path):
+        files = {
+            "src/tracker.go": "func (t *Tracker) MarkIdentityResolved() {}\n",
+            "src/tracker_test.go": "package tracker\nimport \"testing\"\nfunc TestTracker(t *testing.T) {}\n",
+        }
+        with self._fixture(spec_text=AUTHORITATIVE_SPEC, manifest=manifest, files=files) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
-        self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("MarkIdentityBound", completed.stdout + completed.stderr)
+        self.assertIn("obsolete_code_contracts[0] 旧契约", completed.stdout + completed.stderr)
 
     def test_draft_code_contract_drift_is_warning(self):
         manifest = _base_manifest()

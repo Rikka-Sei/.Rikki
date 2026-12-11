@@ -6,13 +6,30 @@
 --
 -- 诊断行形如 `FAIL <case> [#<n> ...]`：`#<n>` 是**语料行号**（1-based，整文件）；
 -- `#0` 表示无行可指（整文件无记录 / 声明错误），真实行号一律 ≥1。
-module Driver.Oracle.Trace (traceCheck) where
+module Driver.Oracle.Trace (errMapProblems, traceCheck) where
 
 import qualified Driver.Oracle.Labels as L
 import qualified Oracle as O
 import Data.Char (isAlphaNum, isSpace, isUpper)
 import Data.List (isInfixOf, isPrefixOf)
 import Text.Read (readMaybe)
+
+errorConstructors :: [(String, O.Err)]
+errorConstructors = [(show err, err) | err <- [minBound .. maxBound]]
+
+-- | 独立于迹线覆盖校验整张表。零参 Err 的构造子名称由 Show 取得。
+errMapProblems :: [String]
+errMapProblems =
+  [ "FAIL invalid-errmap #0 raw " ++ show raw ++ " 的目标不是 Err 构造子：" ++ show ctor
+  | (raw, ctor) <- L.rawErrors
+  , ctor `notElem` names
+  ]
+  ++ [ "FAIL invalid-errmap #0 Err 构造子缺少 raw 映射：" ++ ctor
+     | ctor <- names
+     , ctor `notElem` map snd L.rawErrors
+     ]
+  where
+    names = map fst errorConstructors
 
 -- | (machine, 语料文本) -> (诊断行, 驱动退出码；契约 §4.4：0 PASS／2 FAIL／3 UNVERIFIED)
 traceCheck :: String -> String -> ([String], Int)
@@ -57,7 +74,7 @@ data Seg = Seg
   , sgObject :: String
   , sgGen :: Int
   , sgRound :: Int
-  , sgSeq :: Int
+  , sgLastSeq :: Int
   , sgCount :: Int
   , sgEvents :: [O.Ev]
   , sgModel :: O.Model
@@ -116,11 +133,11 @@ begin machine n st body = case splitOn '|' body of
 
 newSeg :: Int -> String -> String -> Int -> St -> St
 newSeg n machine o g' st =
-  st { stSeg = Just (Seg n machine o g' 1 1 0 [] (O.initialModel (O.Seed o g'))) }
+  st { stSeg = Just (Seg n machine o g' 1 0 0 [] (O.initialModel (O.Seed o g'))) }
 
 -- | seq 的作用域是 (machine, object, gen, round)：round 变化即从 1 重新计数。
-expectedSeq :: Int -> Seg -> Int
-expectedSeq r' seg = if r' == sgRound seg then sgSeq seg else 1
+expectedSeq :: Int -> Seg -> Integer
+expectedSeq r' seg = if r' == sgRound seg then toInteger (sgLastSeq seg) + 1 else 1
 
 record :: String -> Int -> St -> String -> Either Bad St
 record machine n st body = case splitOn '|' body of
@@ -161,7 +178,7 @@ record machine n st body = case splitOn '|' body of
                             fr' <- readModel n "from" fr
                             to' <- readModel n "to" to
                             effs <- parseEffects n ef
-                            if q' /= expectedSeq r' seg
+                            if toInteger q' /= expectedSeq r' seg
                               then Left ("duplicate",
                                          at n ("seq 应为 " ++ show (expectedSeq r' seg)
                                                 ++ "，实为 " ++ show q'))
@@ -202,7 +219,7 @@ record machine n st body = case splitOn '|' body of
                                                              ++ " invariants 为 False"))
                                               [] ->
                                                 let seg' = seg
-                                                      { sgSeq = expectedSeq r' seg + 1
+                                                      { sgLastSeq = q'
                                                       , sgRound = r'
                                                       , sgCount = sgCount seg + 1
                                                       , sgEvents = sgEvents seg ++ [O.obsEvent obs]
@@ -251,7 +268,7 @@ injectErr n o = case O.obsRawErr o of
   Nothing -> Right (o { O.obsErr = Nothing })
   Just raw -> case lookup raw L.rawErrors of
     Nothing -> Left ("unmapped-error", at n ("原始身份不在 ORACLE-ERRMAP：" ++ raw))
-    Just ctor -> case readMaybe ctor :: Maybe O.Err of
+    Just ctor -> case lookup ctor errorConstructors of
       Nothing -> Left ("unmapped-error", at n ("ERRMAP 目标不是 Err 构造子：" ++ ctor))
       Just e -> Right (o { O.obsErr = Just e })
 
@@ -266,8 +283,11 @@ readModel n what s = case readMaybe s :: Maybe O.Model of
   Nothing -> Left ("bad-observation", at n (what ++ " 不可 Read：" ++ s))
 
 parseInt :: Int -> String -> String -> Either Bad Int
-parseInt n what s = case readMaybe (trim s) :: Maybe Int of
-  Just k -> Right k
+parseInt n what s = case readMaybe (trim s) :: Maybe Integer of
+  Just k
+    | k >= toInteger (minBound :: Int) && k <= toInteger (maxBound :: Int) ->
+        Right (fromInteger k)
+    | otherwise -> Left ("bad-observation", at n (what ++ " 超出 Int 范围：" ++ s))
   Nothing -> Left ("garbage", at n (what ++ " 不是整数：" ++ s))
 
 -- | effects 必须是可 read 的 [Effect]（严格）；不可 read 时再区分

@@ -24,6 +24,8 @@ def audit_baseline(path: pathlib.Path) -> str:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return "invalid-manifest"
+    if not isinstance(data, dict):
+        return "invalid-manifest"
     value = data.get("audit_baseline")
     return value if isinstance(value, str) and value.strip() else "unmarked"
 
@@ -31,10 +33,14 @@ def audit_baseline(path: pathlib.Path) -> str:
 def collect(root: pathlib.Path) -> list[dict]:
     specs_root = root / "docs" / "specs"
     templates = root / ".claude" / "skills" / "core-spec" / "templates" / "tools"
-    if not specs_root.is_dir():
-        raise FileNotFoundError(f"core-spec 目录不存在: {specs_root}")
+    if not root.is_dir():
+        raise FileNotFoundError(f"项目目录不存在: {root}")
+    try:
+        specs = sorted(specs_root.iterdir())
+    except FileNotFoundError:
+        return []
     rows = []
-    for spec in sorted(specs_root.iterdir()):
+    for spec in specs:
         if not spec.is_dir() or not (spec / "spec.md").is_file():
             continue
         text = (spec / "spec.md").read_text(encoding="utf-8")
