@@ -130,7 +130,8 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
         blocks = []
         for machine in (name, *extra_machines):
             blocks.append(
-                f"<!-- SEMANTICS:{machine} BEGIN -->\n```haskell\n{code}```\n\n"
+                f"<!-- SEMANTICS:{machine} BEGIN -->\n```haskell\n{code}```\n"
+                f"<!-- SEMANTICS:{machine} END -->\n\n"
                 f"```LABEL:{machine}\nstate S0 = 起点\n```\n\n"
                 f"<!-- RENDERED:{machine} BEGIN -->\n```mermaid\n{rendered}\n```\n"
                 f"<!-- RENDERED:{machine} END -->\n"

@@ -6,6 +6,7 @@
 |---|---|---|
 | `audit_manifest.json` | 唯一事实源：术语、决策、代码契约、测试锚点、屏障命令 | 每次修改 spec 后同步更新 |
 | `audit_spec.py` | 结构审计器（G0 标题/非空正文及 G1/G3/G4/G5 的机器可验证部分；不检查图的语义） | 每次修改 spec 后 |
+| `spec_markdown.py` | `audit_spec.py` 依赖的标题、围栏和标记扫描器 | 与审计器一同复制和更新 |
 | `test_audit_spec.py` | 审计器负例自测，保证审计器自己会失败 | 每次修改审计器规则后 |
 | `barriers.py` | 验收屏障运行器 | spec 为 authoritative 时必须全绿 |
 

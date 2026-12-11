@@ -67,8 +67,9 @@ REQ-001 示例需求。
 AC-001 验收。
 
 ## 9. 决策日志
+| ID | 已确认决策 | 主要影响章节 | 验证规则 |
+|---|---|---|---|
 | D01 | 示例决策 | 1 | spec 出现 |
-| 已确认决策 | 主要影响章节 | 验证规则 |
 
 ## 10. 验证
 python tools/audit_spec.py
@@ -159,6 +160,48 @@ class AuditTemplateSelfTest(unittest.TestCase):
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("设计图景", completed.stdout)
 
+    def test_html_comments_cannot_supply_required_structure(self):
+        design_title = "### 1.0 设计图景"
+        design_body = "入口 -> 操作者检查 spec -> 成功: 记录结论; 失败: 返回错误。\nspec 是唯一权威。"
+        for content, expected in (
+            ("**状态:** Draft", "头部必须声明唯一状态"),
+            ("**版本:** 0.1", "元信息缺失: 版本:"),
+            ("## 5. 错误模型", "缺少必需章节: ## 5."),
+            ("REQ-001 示例需求。", "需求 ID 至少定义 1 个，实际 0 个"),
+            (design_title, "缺少设计图景正文"),
+            (design_body, "缺少设计图景正文"),
+        ):
+            with self.subTest(content=content):
+                spec = VALID_SPEC.replace(content, "<!--\n" + content + "\n-->")
+                with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+                    completed = _run(tmp, manifest_path)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn(expected, completed.stdout)
+
+    def test_metadata_stays_above_real_headings(self):
+        spec = VALID_SPEC.replace("**状态:** Draft", "**状态**：Draft")
+        spec = ("~~~~markdown\n## 示例标题\n**状态:** Authoritative\n~~~~\n\n" + spec)
+        with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+            for script in (AUDIT, BARRIERS):
+                with self.subTest(script=script.name):
+                    completed = _run(tmp, manifest_path, script)
+                    self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+        misplaced = spec.replace("**版本:** 0.1\n", "").replace("错误表。", "**版本:** 0.1\n错误表。")
+        with self._fixture(spec_text=misplaced) as (_, tmp, manifest_path):
+            completed = _run(tmp, manifest_path)
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("元信息缺失: 版本:", completed.stdout)
+
+    def test_status_in_header_list_example_does_not_count(self):
+        spec = VALID_SPEC.replace("**状态:** Draft", "- 示例\n  **状态:** Draft")
+        with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+            for script in (AUDIT, BARRIERS):
+                with self.subTest(script=script.name):
+                    completed = _run(tmp, manifest_path, script)
+                    self.assertNotEqual(completed.returncode, 0)
+                    self.assertIn("头部必须声明唯一状态", completed.stdout + completed.stderr)
+
     def test_scope_sections_reject_goal_ids(self):
         for item in ("- 说明发布结果。", "- 不定义部署方式。"):
             with self.subTest(item=item):
@@ -227,6 +270,27 @@ class AuditTemplateSelfTest(unittest.TestCase):
             completed = _run(tmp, manifest_path)
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
+    def test_required_sections_are_unique_and_ordered(self):
+        for spec, expected in (
+            (VALID_SPEC.replace("## 5. 错误模型", "## 5. 错误模型\n\n## 5. 错误模型"), "必需章节重复"),
+            (VALID_SPEC.replace("## 5. 错误模型", "## 5. 错误模型\n\n## 5. 错误附注"), "必需章节的编号重复"),
+            (VALID_SPEC.replace("5. 错误模型", "6. 非功能需求（NFR）", 1)
+             .replace("6. 非功能需求（NFR）\n性能数据。", "5. 错误模型\n性能数据。"), "必需章节顺序"),
+        ):
+            with self.subTest(expected=expected):
+                with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+                    completed = _run(tmp, manifest_path)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn(expected, completed.stdout)
+
+    def test_atx_closers_and_tabs_share_section_rules(self):
+        spec = (VALID_SPEC.replace("### 1.0 设计图景", "  ###\t1.0\t设计图景 ###")
+                .replace("### 1.1 目标", "### 1.1 目标 ###")
+                .replace("## 5. 错误模型", "## 5. 错误模型 ##"))
+        with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+            completed = _run(tmp, manifest_path)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
     def test_vague_term_fails(self):
         spec = VALID_SPEC.replace("状态机文本。", "状态机可能快速切换。")
         with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
@@ -282,6 +346,34 @@ class AuditTemplateSelfTest(unittest.TestCase):
             completed = _run(tmp, manifest_path)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
+    def test_unnumbered_heading_ends_requirement_section(self):
+        for heading in ("## 补充阅读", "补充阅读\n---"):
+            with self.subTest(heading=heading):
+                spec = VALID_SPEC.replace("REQ-001 示例需求。", f"REQ-001 示例需求。\n\n{heading}\n\n- REQ-002 参考项")
+                with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+                    completed = _run(tmp, manifest_path)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("引用未定义需求 ID: REQ-002", completed.stdout)
+
+    def test_requirement_table_does_not_need_outer_pipes(self):
+        spec = VALID_SPEC.replace("REQ-001 示例需求。", "ID | 需求\n:--- | ---:\n`REQ-001` | 检查 A\\|B")
+        with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+            completed = _run(tmp, manifest_path)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+    def test_quoted_and_fenced_requirement_tables_do_not_define_ids(self):
+        for example in (
+            "> ID | 需求\n> --- | ---\n> REQ-001 | 示例需求",
+            "~~~~markdown\nID | 需求\n--- | ---\nREQ-001 | 示例需求\n~~~~",
+            "| REQ-001 | 只有单行 |",
+        ):
+            with self.subTest(example=example):
+                spec = VALID_SPEC.replace("REQ-001 示例需求。", "参见 REQ-001。\n\n" + example)
+                with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+                    completed = _run(tmp, manifest_path)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("引用未定义需求 ID: REQ-001", completed.stdout)
+
     def test_obsolete_term_in_spec_fails(self):
         manifest = _base_manifest()
         manifest["decisions"][0]["obsolete_terms"] = ["LegacyName"]
@@ -300,6 +392,33 @@ class AuditTemplateSelfTest(unittest.TestCase):
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertIn("手绘 stateDiagram", completed.stdout + completed.stderr)
 
+    def test_hand_drawn_state_diagram_with_other_fences_or_containers_fails(self):
+        diagrams = (
+            "~~~mermaid\nstateDiagram-v2\n    [*] --> Idle\n~~~~",
+            "```mermaid\n%% 注释\nstateDiagram\n    [*] --> Idle\n````",
+            "```{mermaid}\nstateDiagram-v2\n```",
+            "```{.mermaid #state}\nstateDiagram-v2\n```",
+            "> ~~~mermaid\n> stateDiagram-v2\n> ~~~",
+            "- 示例\n  ```mermaid\n  stateDiagram-v2\n  ```",
+        )
+        for source in diagrams:
+            with self.subTest(source=source):
+                spec = VALID_SPEC.replace("状态机文本。", "状态机文本。\n\n" + source)
+                with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+                    completed = _run(tmp, manifest_path)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("手绘 stateDiagram", completed.stdout)
+
+    def test_state_diagram_example_and_flowchart_pass(self):
+        spec = VALID_SPEC.replace(
+            "状态机文本。",
+            "状态机文本。\n\n````markdown\n```mermaid\nstateDiagram-v2\n```\n````\n\n"
+            "```mermaid\nflowchart TD\n    stateDiagram --> End\n```",
+        )
+        with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+            completed = _run(tmp, manifest_path)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
     def test_generated_oracle_state_diagram_passes(self):
         spec = VALID_SPEC.replace(
             "状态机文本。",
@@ -311,6 +430,46 @@ class AuditTemplateSelfTest(unittest.TestCase):
         with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+    def test_generated_state_diagram_uses_shared_markdown_boundaries(self):
+        spec = VALID_SPEC.replace(
+            "状态机文本。",
+            "状态机文本。\n<!-- ORACLE:auth BEGIN -->\n~~~haskell\nmodule Oracle where\n~~~~\n"
+            "<!-- ORACLE:auth END -->\n```ORACLE-LABEL:auth \nstate Idle = 空闲\n````\n"
+            "<!-- RENDERED-ORACLE:auth BEGIN -->\n~~~mermaid \nstateDiagram-v2\n"
+            "    [*] --> Idle\n~~~~\n<!-- RENDERED-ORACLE:auth END -->",
+        )
+        with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+            completed = _run(tmp, manifest_path)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+    def test_example_label_cannot_satisfy_generated_diagram(self):
+        spec = VALID_SPEC.replace(
+            "状态机文本。",
+            "状态机文本。\n<!-- ORACLE:auth BEGIN -->\n```haskell\nmodule Oracle where\n```\n"
+            "<!-- ORACLE:auth END -->\n````markdown\n```ORACLE-LABEL:auth\nstate Idle = 空闲\n```\n````\n"
+            "<!-- RENDERED-ORACLE:auth BEGIN -->\n```mermaid\nstateDiagram-v2\n"
+            "    [*] --> Idle\n```\n<!-- RENDERED-ORACLE:auth END -->",
+        )
+        with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+            completed = _run(tmp, manifest_path)
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("没有同名 ORACLE-LABEL 块", completed.stdout)
+
+    def test_named_fences_bind_only_to_models_in_their_generation(self):
+        model = ("<!-- SEMANTICS:auth BEGIN -->\n```haskell\nmodule Semantics where\n```\n"
+                 "<!-- SEMANTICS:auth END -->\n")
+        for extra, expected in (
+            ("```ORACLE-LABEL:auth\nstate Idle = 空闲\n```", "ORACLE-LABEL:auth 没有同名 ORACLE 块"),
+            ("```ORACLE-ERRMAP:auth\nraw io = ErrIO\n```", "ORACLE-ERRMAP:auth 没有同名 ORACLE 块"),
+            ("```LABEL:other\nstate Idle = 空闲\n```", "LABEL:other 没有同名 SEMANTICS 块"),
+        ):
+            with self.subTest(extra=extra):
+                spec = VALID_SPEC.replace("状态机文本。", "状态机文本。\n" + model + extra)
+                with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+                    completed = _run(tmp, manifest_path)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn(expected, completed.stdout)
 
     def test_oracle_state_diagram_requires_matching_semantics_and_label(self):
         diagram = ("<!-- RENDERED-ORACLE:auth BEGIN -->\n```mermaid\nstateDiagram-v2\n"
@@ -343,7 +502,7 @@ class AuditTemplateSelfTest(unittest.TestCase):
         with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        self.assertIn("生成围栏重复", completed.stdout + completed.stderr)
+        self.assertIn("围栏重复", completed.stdout + completed.stderr)
 
     def test_rendered_oracle_rejects_multiple_diagrams_in_one_block(self):
         diagram = ("<!-- ORACLE:auth BEGIN -->\n```haskell\nmodule Oracle where\n```\n"
@@ -354,7 +513,7 @@ class AuditTemplateSelfTest(unittest.TestCase):
         with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        self.assertIn("必须只包含一个 Mermaid 围栏", completed.stdout + completed.stderr)
+        self.assertIn("必须只包含一个已闭合的 Mermaid 围栏", completed.stdout + completed.stderr)
 
     def test_rendered_oracle_rejects_empty_then_nonempty_diagram(self):
         diagram = ("<!-- ORACLE:auth BEGIN -->\n```haskell\nmodule Oracle where\n```\n"
@@ -365,13 +524,37 @@ class AuditTemplateSelfTest(unittest.TestCase):
         with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        self.assertIn("必须只包含一个 Mermaid 围栏", completed.stdout + completed.stderr)
+        self.assertIn("必须只包含一个已闭合的 Mermaid 围栏", completed.stdout + completed.stderr)
 
     def test_stale_decision_range_fails(self):
-        spec = VALID_SPEC.replace("| D01 | 示例决策 |", "| D01–D24 覆盖声明 |")
+        spec = VALID_SPEC.replace("**版本:** 0.1", "**版本:** 0.1（决策基线：D01–D24）")
         with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertNotEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("决策范围 D01–D24 过期", completed.stdout)
+
+    def test_decision_log_definitions_match_manifest(self):
+        row = "| D01 | 示例决策 | 1 | spec 出现 |"
+        for replacement, message in (
+            ("", "§9 决策日志缺少定义: D01"),
+            ("<!--\n" + row + "\n-->", "§9 决策日志缺少定义: D01"),
+            (row + "\n" + row, "§9 决策日志重复定义: D01"),
+            (row + "\n" + row.replace("D01", "D02"), "§9 决策日志定义未登记在清单: D02"),
+        ):
+            with self.subTest(replacement=replacement):
+                spec = VALID_SPEC.replace(row, replacement).replace("状态机文本。", "状态机文本参见 D01。")
+                with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+                    completed = _run(tmp, manifest_path)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn(message, completed.stdout)
+
+    def test_decision_log_table_supports_gfm_alignment_and_optional_outer_pipes(self):
+        table = ("| ID | 已确认决策 | 主要影响章节 | 验证规则 |\n"
+                 "|---|---|---|---|\n| D01 | 示例决策 | 1 | spec 出现 |")
+        spec = VALID_SPEC.replace(table, "ID | 决策\n:--- | ---:\n**D01** | 保留 A\\|B")
+        with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+            completed = _run(tmp, manifest_path)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
     def test_authoritative_missing_anchor_fails(self):
         manifest = self._authoritative_anchor_manifest({

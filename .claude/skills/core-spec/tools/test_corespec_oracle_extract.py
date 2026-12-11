@@ -178,16 +178,84 @@ class OracleFenceExtractTest(unittest.TestCase):
                 self.assertIn("semTok", sems[0][1])
                 self.assertNotIn("oracleTok", sems[0][1])
 
-    def test_extract_semantics_accepts_begin_only_block(self) -> None:
-        """Keep SEMANTICS extraction independent of ORACLE fence-closure rules.
-
-        SEMANTICS accepts a BEGIN-only block; ORACLE extraction separately
-        requires a matched BEGIN/END pair.
-        """
+    def test_extract_semantics_rejects_begin_only_block(self) -> None:
         text = "<!-- SEMANTICS:m BEGIN -->\n```haskell\nmodule Semantics where\nv = 1\n```\n"
-        self.assertEqual(barrier.extract_semantics(text),
-                         [("m", "module Semantics where\nv = 1\n")])
+        with self.assertRaisesRegex(ValueError, "BEGIN 未配对"):
+            barrier.extract_semantics(text)
         self.assertEqual(barrier.extract_oracles(text), [])
+
+    def test_model_fence_examples_and_inline_ticks(self) -> None:
+        for kind, module, extract in (
+            ("SEMANTICS", "Semantics", barrier.extract_semantics),
+            ("ORACLE", "Oracle", barrier.extract_oracles),
+        ):
+            code = f"module {module} where\n-- ``` is part of the comment\nx = True\n"
+            example = (f"<!-- {kind}:example BEGIN -->\n```haskell\n{code}```\n"
+                       f"<!-- {kind}:example END -->\n")
+            model = (f" <!-- {kind}:active BEGIN -->\n  ~~~~haskell \n"
+                     f"  module {module} where\n  -- <!-- {kind}:ghost BEGIN -->\n"
+                     f"  -- ``` stays inside the code\n  x = True\n  ~~~~~  \n"
+                     f" <!-- {kind}:active END -->\n")
+            hidden = ("~~~~~markdown\n" + example + "~~~~~\n"
+                      + "<pre>\n" + example + "</pre>\n\n"
+                      + '<x-example title="这是一份示例">\n' + example + "</x-example>\n\n"
+                      + "<?sample\n" + example + "?>\n\n"
+                      + "<![CDATA[\n" + example + "]]>\n\n"
+                      + ':::: {.note data-title="}"} :::: \n' + example + ":::\n"
+                      + ":::note[示例]\n" + example + ":::\n"
+                      + "> " + example.strip().replace("\n", "\n> ") + "\n")
+            with self.subTest(kind=kind):
+                got = extract((hidden + model).replace("\n", "\r\n"))
+                self.assertEqual([name for name, _ in got], ["active"])
+                self.assertEqual(got[0][1], (
+                    f"module {module} where\r\n-- <!-- {kind}:ghost BEGIN -->\r\n"
+                    "-- ``` stays inside the code\r\nx = True\r\n"))
+
+    def test_model_requires_matching_fence_line_and_only_one_fence(self) -> None:
+        good = oracle_block("m")
+        for bad in (
+            good.replace("```\n<!-- ORACLE", "``\n<!-- ORACLE"),
+            good.replace("```\n<!-- ORACLE", "``` with trailing text\n<!-- ORACLE"),
+            good.replace("```\n<!-- ORACLE", "```\nExtra text\n<!-- ORACLE"),
+            good.replace("```\n<!-- ORACLE", "```\n```haskell\nx = 1\n```\n<!-- ORACLE"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                barrier.extract_oracles(bad)
+
+    def test_named_data_fences_reject_duplicate_active_blocks(self) -> None:
+        for kind, extract, payload in (
+            ("LABEL", barrier.extract_labels, "state S0 = 初始"),
+            ("ORACLE-LABEL", barrier.extract_oracle_labels, "state S0 = 初始"),
+            ("ORACLE-ERRMAP", barrier.extract_errmap, "raw timeout = ErrTimeout"),
+        ):
+            block = f"~~~{kind}:m \n{payload}\n~~~~\n"
+            with self.subTest(kind=kind):
+                example = f"````markdown\n{block}````\n"
+                self.assertEqual(extract(example + block, "m"), extract(block, "m"))
+                with self.assertRaisesRegex(ValueError, f"{kind}:m 围栏重复"):
+                    extract(example + block * 2, "m")
+                with self.assertRaisesRegex(ValueError, f"{kind}:m 围栏未闭合"):
+                    extract(block.removesuffix("~~~~\n"), "m")
+
+    def test_generated_view_keeps_surrounding_markdown_and_line_endings(self) -> None:
+        for kind, check, update in (
+            ("RENDERED", barrier.check_rendered_fence,
+             lambda file: barrier.update_rendered_fence(file, "m", "stateDiagram-v2\n[*] --> New")),
+            ("RENDERED-ORACLE", barrier.check_oracle_rendered_fence,
+             lambda file: barrier.update_oracle_rendered_fences(
+                 file, [("m", "stateDiagram-v2\n[*] --> New")])),
+        ):
+            sample = (f" <!-- {kind}:m BEGIN -->\r\n"
+                      "  ~~~~mermaid  \r\n  stateDiagram-v2\r\n  [*] --> Old\r\n  ~~~~~\r\n"
+                      f" <!-- {kind}:m END -->\r\n")
+            prefix = "````markdown\r\n" + sample + "````\r\n"
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                spec = pathlib.Path(directory) / "spec.md"
+                spec.write_bytes((prefix + sample).encode())
+                self.assertEqual(check(spec, "m", "stateDiagram-v2\n[*] --> Different"), 1)
+                update(spec)
+                self.assertEqual(spec.read_bytes(), (prefix + sample.replace("Old", "New")).encode())
+                self.assertEqual(check(spec, "m", "stateDiagram-v2\n[*] --> New"), 0)
 
     def test_extract_oracle_labels_returns_four_buckets(self) -> None:
         text = label_fence("m",

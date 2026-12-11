@@ -7,12 +7,12 @@
 有未闭环的阻断项）。
 
 与 AI 的配合方式（可选、外部进行）：
-  1. --emit    生成评审材料（设计图、嵌入语义、标签、传递依赖、检查清单）
+  1. --emit    生成评审材料（正文条款、设计图、嵌入语义、标签、传递依赖、检查清单）
   2. 由 AI 或人工依该材料评审，findings 首行保留材料中的 hash: <哈希>，后续写结论
   3. --record <findings>   核对所审哈希，写入非空评审结论
   4. --check   核对留档结论、当前哈希及未闭环 BLOCKING 项
 
-设计图、语义、标签或传递依赖变更后，需评审新材料。旧版哈希留档也须重新评审。
+正文条款、设计图、语义、标签或传递依赖变更后，需评审新材料。旧版哈希留档也须重新评审。
 
 用法：
   python spec_review.py <spec-dir> --emit
@@ -33,12 +33,14 @@ import json
 import pathlib
 import re
 import sys
+from collections.abc import Iterator
 
 import spec_barrier
+from spec_markdown import Fence, MarkdownDocument, fence_between, scan
 
 REPO_ROOT = spec_barrier.REPO_ROOT
 BLOCKING_PREFIX = "BLOCKING:"
-REVIEW_HASH_VERSION = 2
+REVIEW_HASH_VERSION = 3
 
 
 def fail(msg: str) -> int:
@@ -47,39 +49,111 @@ def fail(msg: str) -> int:
 
 
 def machine_blocks(spec_text: str, generation: str) -> dict[str, str]:
-    if generation == "Oracle":
-        return dict(spec_barrier.extract_oracles(spec_text))
-    blocks = spec_barrier.extract_semantics(spec_text)
-    machines = dict(blocks)
-    if len(machines) != len(blocks):
-        raise ValueError("SEMANTICS 机器名重复，无法关联单台机器的评审留档")
+    extract = spec_barrier.extract_oracles if generation == "Oracle" else spec_barrier.extract_semantics
+    machines = dict(extract(spec_text))
+    if machines:
+        _check_review_file_names(scan(spec_text), generation.upper(), machines)
     return machines
 
 
-_MARKDOWN_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_MARKDOWN_SECTION = re.compile(r"^ {0,3}#{1,3}(?:[ \t]|$)")
-_DESIGN_HEADING = re.compile(r"^ {0,3}###[ \t]+1\.0[ \t]+设计图景[ \t]*$")
+_TOOL_FENCE = re.compile(r"(?:LABEL|ORACLE-LABEL|ORACLE-ERRMAP):\S+")
+_MARKED_LANGUAGES = {
+    "SEMANTICS": "haskell", "ORACLE": "haskell",
+    "RENDERED": "mermaid", "RENDERED-ORACLE": "mermaid",
+}
+
+
+def _paired_fences(document: MarkdownDocument, kind: str, language: str) -> Iterator[tuple[str, Fence]]:
+    """枚举局部完好的块，避免另一代的语法错误影响当前代评审。"""
+    markers = [marker for marker in document.markers if marker.kind == kind]
+    for begin, end in zip(markers, markers[1:]):
+        if begin.action == "BEGIN" and end.action == "END" and begin.name == end.name:
+            fence = fence_between(document, begin, end, language)
+            if fence is not None:
+                yield begin.name, fence
+
+
+def _review_stem(name: str, kind: str) -> str:
+    return f"{name}.oracle" if kind == "ORACLE" else name
+
+
+def _check_review_file_names(document: MarkdownDocument, kind: str,
+                             machines: dict[str, str]) -> None:
+    other = "SEMANTICS" if kind == "ORACLE" else "ORACLE"
+    other_names = (name for name, _ in _paired_fences(document, other, "haskell")
+                   if other != "ORACLE" or spec_barrier._valid_file_component(name))
+    claimed: dict[str, tuple[str, str]] = {}
+    for candidate_kind, names in ((kind, machines), (other, other_names)):
+        for name in names:
+            stem = _review_stem(name, candidate_kind)
+            key = spec_barrier._file_name_key(stem)
+            previous = claimed.get(key)
+            if previous and previous[0] == kind:
+                previous_kind, previous_name = previous
+                raise ValueError(f"评审文件名冲突：{previous_kind}:{previous_name} 与 "
+                                 f"{candidate_kind}:{name} 的评审文件名相同（{stem}）")
+            claimed[key] = candidate_kind, name
+
+
+def _excluded_spans(document: MarkdownDocument) -> list[tuple[int, int]]:
+    """正文保留契约代码。模型与标签单列，生成图交给视图门。"""
+    source = document.text
+    spans = [(fence.start, fence.end) for fence in document.fences
+             if _TOOL_FENCE.fullmatch(fence.language)]
+    if document.front_matter_end:
+        spans.append((0, document.front_matter_end))
+    for start, end in document.comments:
+        line_start = source.rfind("\n", 0, start) + 1
+        line_end = source.find("\n", end)
+        line_end = len(source) if line_end == -1 else line_end + 1
+        if not source[line_start:start].strip() and not source[end:line_end].strip():
+            start, end = line_start, line_end
+        spans.append((start, end))
+    for kind, language in _MARKED_LANGUAGES.items():
+        spans.extend((fence.start, fence.end) for _, fence in _paired_fences(document, kind, language))
+    return sorted(spans)
+
+
+def _source_without_spans(source: str, start: int, end: int,
+                          excluded: list[tuple[int, int]]) -> str:
+    parts = []
+    for left, right in excluded:
+        if right <= start:
+            continue
+        if left >= end:
+            break
+        if start < left:
+            parts.append(source[start:left])
+        start = min(right, end)
+    parts.append(source[start:end])
+    return "".join(parts)
+
+
+def review_source(spec_text: str) -> tuple[str, str]:
+    """提取在评审材料中单列的设计图景及其余可见正文。"""
+    document = scan(spec_text)
+    excluded = _excluded_spans(document)
+    for index, heading in enumerate(document.headings):
+        if heading.level != 3 or heading.title != "1.0 设计图景":
+            continue
+        design_end = next((following.start for following in document.headings[index + 1:]
+                           if following.level <= 3), len(spec_text))
+        design = _source_without_spans(spec_text, heading.end, design_end, excluded)
+        excluded = sorted([*excluded, (heading.start, design_end)])
+        break
+    else:
+        design = ""
+    return design, _source_without_spans(spec_text, 0, len(spec_text), excluded)
 
 
 def design_view(spec_text: str) -> str:
-    """按围栏外的标题定位设计章节，保留该章节的原文。"""
-    offset = 0
-    start = None
-    fence = ""
-    for line in spec_text.splitlines(keepends=True):
-        text = line.rstrip("\r\n")
-        marker = _MARKDOWN_FENCE.match(text)
-        if fence:
-            if marker and marker[1].startswith(fence) and not marker[2].strip(" \t"):
-                fence = ""
-        elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
-            fence = marker[1]
-        elif start is not None and _MARKDOWN_SECTION.match(text):
-            return spec_text[start:offset]
-        elif start is None and _DESIGN_HEADING.match(text):
-            start = offset + len(line)
-        offset += len(line)
-    return spec_text[start:] if start is not None else ""
+    return review_source(spec_text)[0]
+
+
+def _quoted(text: str, language: str = "") -> list[str]:
+    longest_run = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest_run + 1)
+    return [f"{fence}{language}", text.rstrip("\n"), fence, ""]
 
 
 @dataclasses.dataclass
@@ -87,6 +161,7 @@ class ReviewMaterial:
     name: str
     generation: str
     design: str
+    prose: str
     model: str
     labels: dict[str, list[tuple[str, str]]]
     errmap: list[tuple[str, str]]
@@ -108,7 +183,9 @@ def review_material(spec_text: str, spec_name: str, name: str, code: str,
     else:
         labels = spec_barrier.extract_labels(spec_text, name)
         errmap = []
-    return ReviewMaterial(name, generation, design_view(spec_text), code, labels, errmap, imports)
+    design, prose = review_source(spec_text)
+    return ReviewMaterial(name, generation, design.rstrip("\n"), prose.strip("\n"),
+                          code, labels, errmap, imports)
 
 
 def machine_hash(spec_text: str, name: str, generation: str = "Semantics") -> str:
@@ -136,38 +213,37 @@ def cmd_emit(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, oracle: bool = F
     spec_text = spec_md.read_text(encoding="utf-8")
     generation = "Oracle" if oracle else "Semantics"
     machine_kind = "ORACLE" if oracle else "SEMANTICS"
-    suffix = ".oracle" if oracle else ""
     machines = machine_blocks(spec_text, generation)
     if not machines:
         return fail(f"{spec_md} 无 {machine_kind} 块")
     for name, code in machines.items():
         material = review_material(spec_text, spec_dir.name, name, code, generation)
         h = material.fingerprint()
-        out = reviews_dir / f"{name}{suffix}.prompt.md"
+        out = reviews_dir / f"{_review_stem(name, machine_kind)}.prompt.md"
         body = [f"# 评审材料：{name}（{generation}）", ""]
         if material.design.strip():
-            longest_run = max((len(run) for run in re.findall(r"`+", material.design)), default=0)
-            fence = "`" * max(3, longest_run + 1)
-            body += ["## 待评审的设计图景", "", f"{fence}text", material.design.rstrip("\n"), fence, ""]
+            body += ["## 待评审的设计图景", "", *_quoted(material.design, "text")]
         else:
             body += ["## 设计图景缺失（存量规格待迁移；不得据此宣称 G0 通过）", ""]
-        body += ["## 待评审的嵌入语义", "", "```haskell", material.model.rstrip("\n"), "```", ""]
+        if material.prose.strip():
+            body += ["## 待评审的规格正文", "", *_quoted(material.prose, "markdown")]
+        body += ["## 待评审的嵌入语义", "", *_quoted(material.model, "haskell")]
         if material.imports:
             body += ["## 编译使用的直接和传递依赖", ""]
             for alias, module_code in material.imports:
-                body += [f"### {alias}", "", "```haskell", module_code.rstrip("\n"), "```", ""]
+                body += [f"### {alias}", "", *_quoted(module_code, "haskell")]
         body += ["## 待评审的标签", ""]
         label_lines = [f"{kind} {token} = {label}"
                        for kind, entries in material.labels.items()
                        for token, label in entries]
         if label_lines:
-            body += ["```", *label_lines, "```", ""]
+            body += _quoted("\n".join(label_lines))
         else:
             body += ["（无标签）", ""]
         if oracle:
             body += ["## 待评审的原始错误身份映射（ORACLE-ERRMAP）", ""]
             if material.errmap:
-                body += ["```", *(f"raw {raw} = {err}" for raw, err in material.errmap), "```", ""]
+                body += _quoted("\n".join(f"raw {raw} = {err}" for raw, err in material.errmap))
             else:
                 body += ["（无 ERRMAP 块；驱动未收录的原始身份即 unmapped-error）", ""]
         checklist = [
@@ -177,7 +253,8 @@ def cmd_emit(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, oracle: bool = F
             "3. 每条 note 陈述的性质是否被嵌入语义支持（给出反例即不成立）？",
             "4. 是否有语义中存在的关键行为未被标注、或被标注了语义不存在的行为？",
             "5. 图上每条可达路径的后继是否与语义一致？逐事件核对标签和每条可达迁移（含失败观察）；冲突写 BLOCKING。",
-            "6. 标签是否与 spec 正文行为条款冲突？无设计图时明确记为迁移债务，不得声称 G0 已通过。",
+            "6. 正文中适用于本机的需求、错误模型和验收条款是否与模型和标签一致？"
+            "缺少设计图时记录迁移债务，并将 G0 标为待核对。",
         ]
         if oracle:
             checklist += [
@@ -209,7 +286,6 @@ def cmd_record(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, findings: path
     spec_text = spec_md.read_text(encoding="utf-8")
     generation = "Oracle" if oracle else "Semantics"
     machine_kind = "ORACLE" if oracle else "SEMANTICS"
-    suffix = ".oracle" if oracle else ""
     machines = machine_blocks(spec_text, generation)
     if not machines:
         return fail(f"{spec_md} 无 {machine_kind} 块")
@@ -233,7 +309,7 @@ def cmd_record(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, findings: path
     if reviewed[1] != h:
         return fail(f"findings 哈希已过期或来自其他机器（所审 {reviewed[1]}，当前 {h}），"
                     "请重新 --emit 并评审")
-    out = reviews_dir / f"{name}{suffix}.review.md"
+    out = reviews_dir / f"{_review_stem(name, machine_kind)}.review.md"
     head_lines = [f"name: {name}"]
     if oracle:
         head_lines.append("generation: Oracle")
@@ -253,15 +329,15 @@ def cmd_check(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, oracle: bool = 
     spec_text = spec_md.read_text(encoding="utf-8")
     generation = "Oracle" if oracle else "Semantics"
     machine_kind = "ORACLE" if oracle else "SEMANTICS"
-    suffix = ".oracle" if oracle else ""
     machines = machine_blocks(spec_text, generation)
     if not machines:
         return fail(f"{spec_md} 无 {machine_kind} 块")
     unverified = False
     for name, code in machines.items():
-        review = load_review(reviews_dir / f"{name}{suffix}.review.md")
+        file_name = f"{_review_stem(name, machine_kind)}.review.md"
+        review = load_review(reviews_dir / file_name)
         if review is None:
-            pending = (f"缺少评审留档 reviews/{name}{suffix}.review.md，"
+            pending = (f"缺少评审留档 reviews/{file_name}，"
                        f"先 --emit 生成材料、评审后 --name {name} --record 写入")
         else:
             if not review["body"].strip():

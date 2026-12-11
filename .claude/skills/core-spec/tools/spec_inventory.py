@@ -8,7 +8,28 @@ import json
 import pathlib
 import re
 
-TOOL_NAMES = ("audit_spec.py", "test_audit_spec.py", "barriers.py")
+from spec_markdown import scan
+
+TOOL_NAMES = ("audit_spec.py", "test_audit_spec.py", "barriers.py", "spec_markdown.py")
+_VERSION_FIELD = re.compile(
+    r"^ {0,3}\*\*版本(?:[:：]\*\*|\*\*[ \t]*[:：])[ \t]*(.*)$", re.MULTILINE
+)
+_VERSION_VALUE = re.compile(
+    r"(\d+(?:\.\d+)*(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?)"
+    r"(?:[ \t]*[（(][^）)\n]*[）)])?[ \t]*"
+)
+_STATUS_FIELD = re.compile(
+    r"^ {0,3}\*\*状态(?:[:：]\*\*|\*\*[ \t]*[:：])[ \t]*(.*)$", re.MULTILINE
+)
+_STATUS_VALUE = re.compile(
+    r"(Draft|Authoritative)(?:[ \t]*[（(][^）)\n]*[）)])?[ \t]*", re.IGNORECASE
+)
+
+
+def _metadata_field(header: str, field: re.Pattern, value: re.Pattern) -> str:
+    candidates = field.findall(header)
+    match = value.fullmatch(candidates[0]) if len(candidates) == 1 else None
+    return match[1] if match else "unmarked"
 
 
 def fingerprint(path: pathlib.Path) -> str | None:
@@ -43,16 +64,13 @@ def collect(root: pathlib.Path) -> list[dict]:
     for spec in specs:
         if not spec.is_dir() or not (spec / "spec.md").is_file():
             continue
-        text = (spec / "spec.md").read_text(encoding="utf-8")
-        version = re.search(r"^\*\*版本:\*\*\s*(\d+(?:\.\d+)*(?:[-+][A-Za-z0-9.]+)?)", text, re.MULTILINE)
-        status = re.search(r"^\*\*状态:\*\*\s*(Draft|Authoritative)\b", text, re.MULTILINE | re.IGNORECASE)
-        view = re.search(r"^### 1\.0 设计图景[^\S\n]*\n(.*?)(?=^#{1,3} |\Z)",
-                         text, re.MULTILINE | re.DOTALL)
+        document = scan((spec / "spec.md").read_text(encoding="utf-8"))
+        header = document.preamble_text
         row = {
             "name": spec.name,
-            "spec_version": version.group(1) if version else "unmarked",
-            "status": status.group(1) if status else "unmarked",
-            "design_view": bool(view and view.group(1).strip()),
+            "spec_version": _metadata_field(header, _VERSION_FIELD, _VERSION_VALUE),
+            "status": _metadata_field(header, _STATUS_FIELD, _STATUS_VALUE),
+            "design_view": document.has_section_body(3, "1.0 设计图景"),
             "manifest": (spec / "tools" / "audit_manifest.json").is_file(),
             "audit_baseline": audit_baseline(spec / "tools" / "audit_manifest.json"),
             "template_audit_baseline": audit_baseline(templates / "audit_manifest.json"),

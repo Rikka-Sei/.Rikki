@@ -1,6 +1,6 @@
 {
   "_readme": "core-spec 审计清单模板。复制到 docs/specs/<spec-name>/tools/audit_manifest.json 后填写；spec.md 的设计图先定行为；本清单随后锁定已确认的决策、术语与验证锚点；audit_baseline 仅标识结构审计器/负例基线，不代表 G0 设计已通过。所有键值均可按需增删，但 schema 由同目录 audit_spec.py 校验。",
-  "audit_baseline": "g0-design-v3",
+  "audit_baseline": "g0-design-v4",
   "spec_file": "../spec.md",
   "spec_status": "draft",
   "repo_root": "../../../..",

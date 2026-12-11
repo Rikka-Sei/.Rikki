@@ -100,6 +100,74 @@ class ReviewDesignTest(unittest.TestCase):
     def test_emit_contains_design_view(self):
         self.assertIn("操作者检查对象", self.emit())
 
+    def test_contract_changes_invalidate_both_generations(self):
+        contract = ("\n## 4. 功能需求与接口契约\n\n"
+                    "- REQ-001 接受请求。\n\n"
+                    "~~~text\nSubmit(request: NewRequest)\n~~~~\n\n"
+                    "## 5. 错误模型\n\n超时后保持等待。\n")
+        for oracle in (False, True):
+            with self.subTest(oracle=oracle):
+                flags = ["--oracle"] if oracle else []
+                spec = SPEC
+                if oracle:
+                    spec = (spec.replace("SEMANTICS:", "ORACLE:")
+                            .replace("LABEL:", "ORACLE-LABEL:")
+                            .replace("module Semantics where", "module Oracle where"))
+                spec += contract
+                self.spec_file.write_text(spec, encoding="utf-8")
+                prompt = self.emit(oracle)
+                self.assertIn("## 待评审的规格正文", prompt)
+                self.assertIn("超时后保持等待。", prompt)
+                self.assertIn("Submit(request: NewRequest)", prompt)
+                self.write_findings(prompt, "已核对接口和错误模型。")
+                self.assertEqual(self.run_review("--record", str(self.findings), *flags)[0], 0)
+                self.assertEqual(self.run_review("--check", *flags)[0], 0)
+
+                for original, replacement in (("超时后保持等待", "超时后立即终止"),
+                                              ("NewRequest", "RetryRequest")):
+                    with self.subTest(original=original):
+                        self.spec_file.write_text(spec.replace(original, replacement),
+                                                  encoding="utf-8")
+                        code, output = self.run_review("--check", *flags)
+                        self.assertEqual(code, 3 if oracle else 1, output)
+                        self.assertIn("留档哈希过期", output)
+                        self.assertNotEqual(self.hash_line(self.emit(oracle)), self.hash_line(prompt))
+                        self.assertNotEqual(
+                            self.run_review("--record", str(self.findings), *flags)[0], 0)
+
+    def test_hidden_metadata_comments_and_generated_view_keep_review_fresh(self):
+        spec = ("---\ntitle: 隐藏的文档元数据\n---\n\n" + SPEC
+                + "\n## 5. 错误模型\n\n超时后返回 ErrTimeout。\n"
+                "<!-- 隐藏的修订说明 -->\n"
+                "<!-- RENDERED:alpha BEGIN -->\n"
+                "~~~mermaid  \nstateDiagram-v2\n[*] --> GeneratedIdle\n~~~~\n"
+                "<!-- RENDERED:alpha END -->\n")
+        self.spec_file.write_text(spec, encoding="utf-8")
+        prompt = self.emit()
+        self.assertNotIn("隐藏的文档元数据", prompt)
+        self.assertNotIn("隐藏的修订说明", prompt)
+        self.assertNotIn("GeneratedIdle", prompt)
+        self.write_findings(prompt, "已核对状态机。")
+        self.assertEqual(self.run_review("--record", str(self.findings))[0], 0)
+        edited = (spec.replace("隐藏的文档元数据", "修订后的文档元数据")
+                  .replace("隐藏的修订说明", "另一段长度不同的隐藏批注\n第二行")
+                  .replace("GeneratedIdle", "GeneratedReady"))
+        self.spec_file.write_text(edited, encoding="utf-8")
+        self.assertEqual(self.run_review("--check")[0], 0)
+        self.assertEqual(self.hash_line(prompt), self.hash_line(self.emit()))
+
+    def test_design_heading_ignores_html_comment_and_blockquote(self):
+        fake_heading = ("<!--\n### 1.0 设计图景\n注释里的假图。\n-->\n"
+                        "> ### 1.0 设计图景\n> 引用里的假图。\n\n")
+        visible_heading = "   ###\t1.0\t设计图景 ###"
+        spec = (fake_heading + SPEC.replace("### 1.0 设计图景", visible_heading)
+                .replace("## 3. 系统模型与状态机", "\n系统模型与状态机\n----------------"))
+        self.spec_file.write_text(spec, encoding="utf-8")
+        self.assertEqual(spec_review.design_view(spec), "入口 -> 操作者检查对象 -> 返回结果\n\n")
+        prompt = self.emit()
+        self.assertNotIn("注释里的假图", prompt)
+        self.assertIn("引用里的假图", prompt)
+
     def test_oracle_review_covers_design_with_markdown_fences(self):
         oracle = (SPEC.replace("SEMANTICS:", "ORACLE:").replace("```LABEL:", "```ORACLE-LABEL:")
                   .replace("module Semantics where", "module Oracle where"))
@@ -110,7 +178,8 @@ class ReviewDesignTest(unittest.TestCase):
         self.assertEqual(spec_review.design_view(oracle), design)
         prompt = self.emit(oracle=True)
         self.assertIn("`````text\n" + design + "`````\n", prompt)
-        self.assertNotIn("示例章节", prompt)
+        design_excerpt = prompt.partition("## 待评审的规格正文")[0]
+        self.assertNotIn("示例章节", design_excerpt)
         self.write_findings(prompt, "逐事件已核对。")
         self.assertEqual(self.run_review("--record", str(self.findings), "--oracle")[0], 0)
         self.assertEqual(self.run_review("--check", "--oracle")[0], 0)

@@ -83,6 +83,43 @@ class InventoryTest(unittest.TestCase):
             row, = spec_inventory.collect(root)
             self.assertFalse(row["design_view"])
 
+    def test_metadata_comes_from_visible_preamble_and_design_uses_markdown_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            spec = root / "docs" / "specs" / "beta" / "spec.md"
+            spec.parent.mkdir(parents=True)
+            spec.write_bytes((
+                "<!--\n**版本:** 77.0\n**状态:** Authoritative\n-->\n"
+                "~~~~markdown\n## 示例\n**版本:** 99.0\n**状态:** Authoritative\n"
+                "### 1.0 设计图景\n示例正文\n~~~~\n"
+                "- 示例元数据\n  **版本:** 66.0\n  **状态:** Authoritative\n\n"
+                "**版本**：1.2.3-rc.1+linux\n  **状态**：Draft（待验证）\n"
+                "## 1. 背景与目标 ##\n"
+                "### 1.0 设计图景 ###\n"
+                "~~~text\n入口\n+-- 返回结果\n~~~~\n"
+                "### 1.1 目标\n**状态:** Authoritative\n"
+            ).replace("\n", "\r\n").encode("utf-8"))
+            row, = spec_inventory.collect(root)
+            self.assertEqual(row["spec_version"], "1.2.3-rc.1+linux")
+            self.assertEqual(row["status"], "Draft")
+            self.assertTrue(row["design_view"])
+
+    def test_comments_and_front_matter_do_not_supply_spec_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            spec = root / "docs" / "specs" / "beta" / "spec.md"
+            spec.parent.mkdir(parents=True)
+            spec.write_text(
+                "---\nstatus: Draft\nexample: |\n  **版本:** 0.2\n  **状态:** Draft\n---\n"
+                "# 示例\n## 1. 背景与目标\n### 1.0 设计图景\n<!-- 待补 -->\n"
+                "### 1.1 目标\n- 一个目标。\n",
+                encoding="utf-8",
+            )
+            row, = spec_inventory.collect(root)
+            self.assertEqual(row["spec_version"], "unmarked")
+            self.assertEqual(row["status"], "unmarked")
+            self.assertFalse(row["design_view"])
+
     def test_identical_template_and_missing_tools(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -93,9 +130,13 @@ class InventoryTest(unittest.TestCase):
             (path / "tools").mkdir(parents=True)
             (path / "spec.md").write_text("# alpha", encoding="utf-8")
             (path / "tools" / "audit_spec.py").write_text("same", encoding="utf-8")
+            (templates / "spec_markdown.py").write_text("scanner", encoding="utf-8")
             row, = spec_inventory.collect(root)
             self.assertEqual(row["audit_spec.py"], "same")
             self.assertEqual(row["test_audit_spec.py"], "missing")
+            self.assertEqual(row["spec_markdown.py"], "missing")
+            self.assertEqual(row["spec_markdown.py_template_hash"],
+                             spec_inventory.fingerprint(templates / "spec_markdown.py"))
 
 
 if __name__ == "__main__":

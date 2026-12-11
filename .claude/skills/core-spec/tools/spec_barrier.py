@@ -48,6 +48,8 @@ import tempfile
 import time
 import unicodedata
 
+from spec_markdown import Fence, MarkdownDocument, marked_fences, scan
+
 SKILL_TOOLS = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = SKILL_TOOLS.parents[3]
 
@@ -137,12 +139,13 @@ def atomic_write_text(path: pathlib.Path, content: str) -> None:
     os.replace(tmp, path)
 
 
-def read_text_retry(path: pathlib.Path, attempts: int = 20) -> str:
+def read_text_retry(path: pathlib.Path, attempts: int = 20, *, newline: str | None = None) -> str:
     """读文本；并发替换可能短暂触发共享冲突，重试即可。"""
     last: OSError | None = None
     for _ in range(attempts):
         try:
-            return path.read_text(encoding="utf-8")
+            with path.open(encoding="utf-8", newline=newline) as source:
+                return source.read()
         except OSError as exc:      # PermissionError / 文件瞬时不可读
             last = exc
             time.sleep(0.05)
@@ -215,13 +218,27 @@ def trace_corpus_problem(trace_text: str) -> str | None:
     return None
 
 
+def _named_fence(spec_text: str, kind: str, name: str) -> str | None:
+    label = f"{kind}:{name}"
+    matches = [fence for fence in scan(spec_text).fences if fence.language == label]
+    if len(matches) > 1:
+        lines = "、".join(str(fence.line) for fence in matches)
+        raise ValueError(f"{label} 围栏重复（第 {lines} 行）")
+    if not matches:
+        return None
+    fence = matches[0]
+    if not fence.closed:
+        raise ValueError(f"{label} 围栏未闭合（第 {fence.line} 行）")
+    return fence.body(spec_text)
+
+
 def extract_labels(spec_text: str, name: str) -> dict:
     """提取 ```LABEL:<name> 围栏：state/event/note 三类键值（工具侧领域标签）。"""
-    m = re.search(r"```LABEL:" + re.escape(name) + r"\n(.*?)\n```", spec_text, re.DOTALL)
+    body = _named_fence(spec_text, "LABEL", name)
     out = {"state": [], "event": [], "note": [], "detail": []}
-    if not m:
+    if body is None:
         return out
-    for line in m.group(1).splitlines():
+    for line in body.splitlines():
         line = line.strip()
         if not line or "=" not in line:
             continue
@@ -257,24 +274,11 @@ def write_labels_module(tmp_path: pathlib.Path, labels: dict) -> None:
 
 def extract_semantics(spec_text: str) -> list[tuple[str, str]]:
     """从 spec.md 提取嵌入 Haskell 代码块：返回 (名称, 代码) 列表。"""
-    pattern = re.compile(
-        r"<!--\s*SEMANTICS:(\S+)\s+BEGIN\s*-->\s*\n"
-        r"```haskell\s*\n(.*?)```",
-        re.DOTALL,
-    )
-    return [(m.group(1), m.group(2)) for m in pattern.finditer(spec_text)]
+    document = scan(spec_text)
+    return [(name, fence.body(spec_text))
+            for name, fence in marked_fences(document, "SEMANTICS", "haskell").items()]
 
 
-# ---------------------------------------------------------------------------
-# ORACLE 新代围栏提取（契约 §2.3 / §6 / §9）：与旧代 SEMANTICS / LABEL 分离。
-#   * extract_oracles       -> `<!-- ORACLE:<m> BEGIN -->` … ```haskell…``` … ORACLE:<m> END
-#   * extract_oracle_labels -> ```ORACLE-LABEL:<m>   state/event/detail/note
-#   * extract_errmap        -> ```ORACLE-ERRMAP:<m>   raw <原始身份> = <Err 构造子>
-# 三类围栏互不吞并；结构非法一律 ValueError（不静默丢弃）。
-# ---------------------------------------------------------------------------
-
-_ORACLE_MARKER_RE = re.compile(r"<!--\s*ORACLE:(\S+)\s+(BEGIN|END)\s*-->")
-_ORACLE_CODE_RE = re.compile(r"\s*\n```haskell\s*\n(.*?)```", re.DOTALL)
 _ORACLE_LABEL_KEYS = ("state", "event", "detail", "note")
 _UNSAFE_FILENAME_CHAR = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
 _WINDOWS_DEVICE_STEM = re.compile(r"(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³])")
@@ -292,45 +296,19 @@ def _valid_file_component(name: str) -> bool:
             and _WINDOWS_DEVICE_STEM.fullmatch(stem.casefold()) is None)
 
 
-def _oracle_fence(name: str, kind: str) -> re.Pattern:
-    return re.compile(r"```" + re.escape(kind) + r":" + re.escape(name) + r"\n(.*?)\n```",
-                      re.DOTALL)
-
-
 def extract_oracles(spec_text: str) -> list[tuple[str, str]]:
-    """提取 ``<!-- ORACLE:<machine> BEGIN -->`` … ```haskell … ``` … ``ORACLE:<machine> END``。
-
-    只认 ORACLE 围栏（``extract_semantics`` 只认 SEMANTICS，两者互不吞并）；BEGIN/END
-    必须成对且同名，同名 machine 出现两次即报错。结构非法一律 ``ValueError``。
-    """
-    markers = list(_ORACLE_MARKER_RE.finditer(spec_text))
-    if len(markers) % 2 != 0:
-        last = markers[-1]
-        raise ValueError(
-            f"ORACLE:{last.group(1)} {last.group(2)} 未配对：围栏必须 BEGIN/END 闭合")
-    blocks: list[tuple[str, str]] = []
+    """提取 ORACLE 独立标记包裹的 Haskell 模型，并检查机器文件名。"""
+    document = scan(spec_text)
+    blocks = marked_fences(document, "ORACLE", "haskell")
     seen: set[str] = set()
-    for idx in range(0, len(markers), 2):
-        begin, end = markers[idx], markers[idx + 1]
-        name = begin.group(1)
+    for name in blocks:
         if not _valid_file_component(name):
             raise ValueError(f"ORACLE 机器名必须是安全的单个文件名：{name!r}")
-        if begin.group(2) != "BEGIN":
-            raise ValueError(f"ORACLE:{name} 的 END 先于 BEGIN：围栏未闭合")
-        if end.group(2) != "END":
-            raise ValueError(
-                f"ORACLE:{name} 的 BEGIN 未闭合（下一个标记是 BEGIN:{end.group(1)}）")
-        if end.group(1) != name:
-            raise ValueError(f"ORACLE BEGIN({name}) 与 END({end.group(1)}) 名称不符")
-        file_key = _file_name_key(name)
-        if file_key in seen:
+        key = _file_name_key(name)
+        if key in seen:
             raise ValueError(f"重复的 ORACLE 机器文件名：{name}")
-        seen.add(file_key)
-        code_m = _ORACLE_CODE_RE.match(spec_text, begin.end())
-        if code_m is None or code_m.end() > end.start():
-            raise ValueError(f"ORACLE:{name} 的 BEGIN 之后未紧随 ```haskell 代码块")
-        blocks.append((name, code_m.group(1)))
-    return blocks
+        seen.add(key)
+    return [(name, fence.body(spec_text)) for name, fence in blocks.items()]
 
 
 def extract_oracle_labels(spec_text: str, name: str) -> dict:
@@ -340,10 +318,10 @@ def extract_oracle_labels(spec_text: str, name: str) -> dict:
     围栏缺席返回四类空桶（完整性由 render 门判定，不在提取层宽判）。
     """
     out: dict[str, list[tuple[str, str]]] = {k: [] for k in _ORACLE_LABEL_KEYS}
-    m = _oracle_fence(name, "ORACLE-LABEL").search(spec_text)
-    if not m:
+    body = _named_fence(spec_text, "ORACLE-LABEL", name)
+    if body is None:
         return out
-    for lineno, raw_line in enumerate(m.group(1).splitlines(), start=1):
+    for lineno, raw_line in enumerate(body.splitlines(), start=1):
         line = raw_line.strip()
         if not line:
             continue
@@ -365,10 +343,10 @@ def extract_errmap(spec_text: str, name: str) -> list[tuple[str, str]]:
     """
     out: list[tuple[str, str]] = []
     seen: dict[str, str] = {}
-    m = _oracle_fence(name, "ORACLE-ERRMAP").search(spec_text)
-    if not m:
+    body = _named_fence(spec_text, "ORACLE-ERRMAP", name)
+    if body is None:
         return out
-    for lineno, raw_line in enumerate(m.group(1).splitlines(), start=1):
+    for lineno, raw_line in enumerate(body.splitlines(), start=1):
         line = raw_line.strip()
         if not line:
             continue
@@ -441,7 +419,10 @@ def load_semantics_block(spec_name: str, sem_name: str) -> str:
     path = spec_md_path(spec_name)
     if not path.is_file():
         raise CorespecImportError(f"找不到 spec：{path}")
-    blocks = dict(extract_semantics(read_text_retry(path)))
+    try:
+        blocks = dict(extract_semantics(read_text_retry(path)))
+    except ValueError as exc:
+        raise CorespecImportError(f"{spec_name} 的 SEMANTICS 围栏非法：{exc}") from exc
     if sem_name not in blocks:
         raise CorespecImportError(
             f"{spec_name} 没有 SEMANTICS:{sem_name}（已有：{', '.join(blocks) or '无'}）"
@@ -551,7 +532,11 @@ def check_semantics(spec_dir: pathlib.Path, name: str, code: str, update_rendere
                 f"[IMPORT] {name} 展开 {', '.join(alias for alias, _ in imported)}",
                 flush=True,
             )
-        write_labels_module(tmp_path, extract_labels(read_text_retry(spec_dir / "spec.md"), name))
+        try:
+            labels = extract_labels(read_text_retry(spec_dir / "spec.md"), name)
+        except ValueError as exc:
+            return fail(f"标签围栏非法：{exc}")
+        write_labels_module(tmp_path, labels)
 
         # 门 1：编译门（固定驱动 + 提取出的 Semantics 模块）
         print(f"[BARRIER] 编译门 {name}", flush=True)
@@ -655,98 +640,83 @@ def check_semantics(spec_dir: pathlib.Path, name: str, code: str, update_rendere
     return LEGACY_UNVERIFIED_RC
 
 
-def _fence_pattern(name: str) -> re.Pattern:
-    return re.compile(
-        r"<!--\s*RENDERED:" + re.escape(name) + r"\s+BEGIN\s*-->\s*\n```mermaid\n(.*?)\n?```\s*\n?<!--\s*RENDERED:"
-        + re.escape(name) + r"\s+END\s*-->",
-        re.DOTALL)
+def _rendered_fences(spec_md: pathlib.Path, kind: str) -> tuple[MarkdownDocument, dict[str, Fence]]:
+    document = scan(read_text_retry(spec_md, newline=""))
+    return document, marked_fences(document, kind, "mermaid")
+
+
+def _check_rendered_fence(spec_md: pathlib.Path, name: str, rendered: str, *, oracle: bool) -> int:
+    kind = "RENDERED-ORACLE" if oracle else "RENDERED"
+    if not spec_md.is_file():
+        return fail(f"spec.md 不存在：{spec_md}")
+    try:
+        document, fences = _rendered_fences(spec_md, kind)
+    except ValueError as exc:
+        return fail(f"视图围栏非法：{exc}")
+    fence = fences.get(name)
+    if fence is None:
+        mode = "ORACLE " if oracle else ""
+        result = "（本次非 strict）" if oracle else ""
+        print(f"[WARN] {mode}视图门跳过：{spec_md.name} 无 {kind}:{name} 锚点区块{result}",
+              flush=True)
+        return ORACLE_UNVERIFIED_RC if oracle else 0
+    if norm_eol(fence.body(document.text)).strip() != norm_eol(rendered).strip():
+        flag = "--oracle " if oracle else ""
+        return fail(f"视图漂移：spec.md 的 {kind}:{name} 区块与驱动 render 输出不一致；"
+                    f"运行 {flag}--update-rendered 重新渲染")
+    print(f"[PASS] 视图门（{kind} 围栏一致）", flush=True)
+    return 0
 
 
 def check_rendered_fence(spec_md: pathlib.Path, name: str, rendered: str) -> int:
-    """视图门：spec.md 内 ```RENDERED::<name> 围栏内容与驱动 render 输出 diff。"""
-    if not spec_md.is_file():
-        return fail(f"spec.md 不存在：{spec_md}")
-    m = _fence_pattern(name).search(read_text_retry(spec_md))
-    if m is None:
-        print(f"[WARN] 视图门跳过：{spec_md.name} 无 RENDERED:{name} 锚点区块", flush=True)
-        return 0
-    if m.group(1).strip() != rendered.strip():
-        return fail(
-            f"视图漂移：spec.md 的 RENDERED:{name} 区块与驱动 render 输出不一致；"
-            f"运行 --update-rendered 重新渲染"
-        )
-    print("[PASS] 视图门（RENDERED 围栏一致）", flush=True)
-    return 0
-
-
-def update_rendered_fence(spec_md: pathlib.Path, name: str, rendered: str) -> int:
-    """把驱动 render 输出写回 spec.md 的 ```RENDERED::<name> 围栏。"""
-    if not spec_md.is_file():
-        return fail(f"spec.md 不存在：{spec_md}")
-    text = read_text_retry(spec_md)
-    pat = _fence_pattern(name)
-    if pat.search(text) is None:
-        print(f"[SKIP] spec.md 无 RENDERED:{name} 锚点区块，跳过视图更新", flush=True)
-        return 0
-    repl = ("<!-- RENDERED:" + name + " BEGIN -->\n```mermaid\n" + rendered
-            + "\n```\n<!-- RENDERED:" + name + " END -->")
-    new_text = pat.sub(lambda _m: repl, text, count=1)
-    atomic_write_text(spec_md, new_text)
-    print(f"[UPDATE] 视图已更新：RENDERED::{name}", flush=True)
-    return 0
-
-
-# ---------------------------------------------------------------------------
-# ORACLE 新代门（契约 §7 §9）：与旧代 RENDERED 围栏分离，用 RENDERED-ORACLE:<name>。
-# ---------------------------------------------------------------------------
-
-def _oracle_fence_pattern(name: str) -> re.Pattern:
-    return re.compile(
-        r"<!--\s*RENDERED-ORACLE:" + re.escape(name) + r"\s+BEGIN\s*-->\s*\n```mermaid\n(.*?)"
-        r"\n?```\s*\n?<!--\s*RENDERED-ORACLE:" + re.escape(name) + r"\s+END\s*-->",
-        re.DOTALL)
+    """校验旧代生成图与驱动输出。"""
+    return _check_rendered_fence(spec_md, name, rendered, oracle=False)
 
 
 def check_oracle_rendered_fence(spec_md: pathlib.Path, name: str, rendered: str) -> int:
-    """ORACLE 视图门：RENDERED-ORACLE:<name> 围栏与驱动 render diff。
+    """校验 ORACLE 生成图。缺少视图锚点须记为未验证。"""
+    return _check_rendered_fence(spec_md, name, rendered, oracle=True)
 
-    返回 0=一致；1=漂移（门失败）；``ORACLE_UNVERIFIED_RC``=无锚点跳过——**跳过不等于通过**，
-    本次不得判 strict（视图门没有被执行，就不能声称它绿）。
-    """
+
+def _update_rendered_fences(spec_md: pathlib.Path, kind: str,
+                            prepared: list[tuple[str, str]]) -> None:
+    document, fences = _rendered_fences(spec_md, kind)
+    updates = {}
+    for name, rendered in prepared:
+        fence = fences.get(name)
+        if fence is None:
+            print(f"[SKIP] spec.md 无 {kind}:{name} 锚点区块，跳过视图更新", flush=True)
+            continue
+        indent = " " * fence.indent
+        opener = document.text[fence.start:fence.body_start]
+        line_end = re.search(r"(?:\r\n|\r|\n)$", opener)[0]
+        lines = norm_eol(rendered).rstrip("\n").split("\n")
+        content = line_end.join(indent + line if line else "" for line in lines)
+        updates[name] = (fence, content + line_end)
+    if updates:
+        text = document.text
+        for fence, body in sorted(updates.values(), key=lambda update: update[0].start, reverse=True):
+            text = text[:fence.body_start] + body + text[fence.body_end:]
+        atomic_write_text(spec_md, text)
+        for name in updates:
+            print(f"[UPDATE] 视图已更新：{kind}::{name}", flush=True)
+
+
+def update_rendered_fence(spec_md: pathlib.Path, name: str, rendered: str) -> int:
+    """把驱动输出写入旧代生成图，保留原围栏标记和外围文档。"""
     if not spec_md.is_file():
         return fail(f"spec.md 不存在：{spec_md}")
-    m = _oracle_fence_pattern(name).search(read_text_retry(spec_md))
-    if m is None:
-        print(f"[WARN] ORACLE 视图门跳过：{spec_md.name} 无 RENDERED-ORACLE:{name} 锚点区块"
-              f"（本次非 strict）", flush=True)
-        return ORACLE_UNVERIFIED_RC
-    if m.group(1).strip() != rendered.strip():
-        return fail(
-            f"ORACLE 视图漂移：spec.md 的 RENDERED-ORACLE:{name} 区块与驱动 render 输出不一致；"
-            f"运行 --oracle --update-rendered 重新渲染"
-        )
-    print("[PASS] ORACLE 视图门（RENDERED-ORACLE 围栏一致）", flush=True)
+    try:
+        _update_rendered_fences(spec_md, "RENDERED", [(name, rendered)])
+    except ValueError as exc:
+        return fail(f"视图围栏非法：{exc}")
     return 0
 
 
 def update_oracle_rendered_fences(spec_md: pathlib.Path,
                                   prepared: list[tuple[str, str]]) -> None:
     """所有机器渲染成功后，一次写入本 spec 的 ORACLE 视图。"""
-    text = read_text_retry(spec_md)
-    updated = []
-    for name, rendered in prepared:
-        repl = ("<!-- RENDERED-ORACLE:" + name + " BEGIN -->\n```mermaid\n" + rendered
-                + "\n```\n<!-- RENDERED-ORACLE:" + name + " END -->")
-        text, count = _oracle_fence_pattern(name).subn(lambda _m: repl, text, count=1)
-        if count:
-            updated.append(name)
-        else:
-            print(f"[SKIP] spec.md 无 RENDERED-ORACLE:{name} 锚点区块，跳过视图更新",
-                  flush=True)
-    if updated:
-        atomic_write_text(spec_md, text)
-        for name in updated:
-            print(f"[UPDATE] ORACLE 视图已更新：RENDERED-ORACLE::{name}", flush=True)
+    _update_rendered_fences(spec_md, "RENDERED-ORACLE", prepared)
 
 
 # ORACLE 门：驱动退出码约定（契约 §4.4）与屏障映射。
@@ -1002,8 +972,11 @@ def update_oracle_rendered(spec_dir: pathlib.Path, oracles: list[tuple[str, str]
                 return fail(f"ORACLE 视图更新失败：{name} render 不可用"
                             f"（驱动退出码 {result.returncode}）（未落盘）")
             prepared.append((name, rendered))
-    with update_lock(spec_dir):
-        update_oracle_rendered_fences(spec_dir / "spec.md", prepared)
+    try:
+        with update_lock(spec_dir):
+            update_oracle_rendered_fences(spec_dir / "spec.md", prepared)
+    except ValueError as exc:
+        return fail(f"ORACLE 视图围栏非法：{exc}（未落盘）")
     print("[UPDATE] ORACLE 只生成视图（未验证；不构成 strict 证据）", flush=True)
     return 0
 
@@ -1098,7 +1071,10 @@ def main(argv: list[str] | None = None) -> int:
     if not spec_md.is_file():
         return fail(f"spec.md 不存在：{spec_md}")
 
-    semantics = extract_semantics(read_text_retry(spec_md))
+    try:
+        semantics = extract_semantics(read_text_retry(spec_md))
+    except ValueError as exc:
+        return fail(f"SEMANTICS 围栏提取失败：{exc}")
     if not semantics:
         return fail("spec.md 中无 SEMANTICS 标记的嵌入代码块")
     for sname, scode in semantics:
