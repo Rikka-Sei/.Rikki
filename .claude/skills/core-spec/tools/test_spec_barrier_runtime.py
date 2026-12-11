@@ -7,7 +7,7 @@
 真实拉起 python 子进程，证明 ``run`` 本体不是被纯 mock 掉的。
 
 测试命名的都是生产行为（改动实现会破坏的行为）：
-  * 编译成功但 snapshot 进程非零退出 / 空输出；
+  * 编译成功但 properties 进程非零退出 / 空输出；
   * render 进程非零退出；
   * tracecheck 进程非零退出、以及 legacy 语料空/垃圾；
   * driver 挂起（超时）；
@@ -16,7 +16,7 @@
   * 多机器聚合：任一机器硬失败（1）优先于"仅 legacy 未验证"（3），且 3 不得短路扫描；
   * 超时要保留超时前的 stderr/stdout 原文；
   * 屏障自身的临时编译目录也必须落在 repo/.tmp；
-  * `--update-snapshot` 必须 snapshot 与 render 都 valid 才落盘（不留半写）。
+  * `--update-rendered` 只写生成图，渲染失败不改 spec。
 
 Each fixture uses an isolated temporary repository root with UTF-8/LF files;
 the barrier's scratch-directory placement is checked relative to that root.
@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import pathlib
 import re
 import subprocess
@@ -51,7 +52,7 @@ LEGACY_UNVERIFIED_RC = 3
 
 # 与真实 driver 输出一致的合法迹线（traceCheck 对合法迹线返回空列表 → stdout 为空）。
 VALID_TRACE = "TRACE s1|EvStep|Start|Done|EffectA\n"
-DEFAULT_SNAPSHOT = "STATE Start\nSTATE Done\nPROP TerminalClosure|PASS|0\nPROP Liveness|PASS|0\n"
+DEFAULT_PROPERTIES = "PROP TerminalClosure|PASS|0\nPROP Liveness|PASS|0\n"
 DEFAULT_RENDERED = 'stateDiagram-v2\n    state "未解析" as Start\n'
 
 
@@ -66,13 +67,13 @@ class DriverStub:
         self,
         *,
         ghc: tuple[int, str] = (0, ""),
-        snapshot: tuple[int, str] = (0, DEFAULT_SNAPSHOT),
+        properties: tuple[int, str] | list[tuple[int, str]] = (0, DEFAULT_PROPERTIES),
         render: tuple[int, str] = (0, DEFAULT_RENDERED),
         tracecheck: tuple[int, str] = (0, ""),
         review: tuple[int, str] = (0, ""),
         raise_on: tuple[str, ...] = (),
     ) -> None:
-        self.results = {"ghc": ghc, "snapshot": snapshot, "render": render,
+        self.results = {"ghc": ghc, "properties": properties, "render": render,
                         "tracecheck": tracecheck, "--check": review}
         self.raise_on = set(raise_on)
         self.used: dict[str, int] = {}
@@ -116,29 +117,26 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
         self,
         *,
         name: str = "model",
-        snapshot_text: str = DEFAULT_SNAPSHOT,
         rendered: str = DEFAULT_RENDERED,
         traces: tuple[tuple[str, str], ...] = (),
         extra_machines: tuple[str, ...] = (),
     ) -> dict:
-        """在隔离临时仓库中造一份最小 spec：每台机器一组 SEMANTICS + LABEL + RENDERED + 快照。
+        """在隔离临时仓库中造一份最小 spec：每台机器一组 SEMANTICS + LABEL + RENDERED。
 
         每次调用都新建独立子目录——subTest 里重复调用不会撞上已有目录。
         ``extra_machines`` 追加多台机器（一个 spec 多个 SEMANTICS 块）。
         """
         spec_dir = pathlib.Path(tempfile.mkdtemp(dir=self.work, prefix=f"spec-{name}-"))
-        (spec_dir / "snapshots").mkdir()
         code = "module Semantics where\nvalue = 1\n"
         blocks = []
         for machine in (name, *extra_machines):
             blocks.append(
-                f"<!-- SEMANTICS:{machine} BEGIN -->\n```haskell\n{code}```\n\n"
+                f"<!-- SEMANTICS:{machine} BEGIN -->\n```haskell\n{code}```\n"
+                f"<!-- SEMANTICS:{machine} END -->\n\n"
                 f"```LABEL:{machine}\nstate S0 = 起点\n```\n\n"
                 f"<!-- RENDERED:{machine} BEGIN -->\n```mermaid\n{rendered}\n```\n"
                 f"<!-- RENDERED:{machine} END -->\n"
             )
-            (spec_dir / "snapshots" / f"{machine}.snap").write_text(
-                snapshot_text, encoding="utf-8", newline="\n")
         (spec_dir / "spec.md").write_text("# fixture\n\n" + "\n".join(blocks),
                                          encoding="utf-8", newline="\n")
         if traces:
@@ -146,8 +144,7 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
             tdir.mkdir(exist_ok=True)
             for filename, content in traces:
                 (tdir / filename).write_text(content, encoding="utf-8", newline="\n")
-        return {"dir": spec_dir, "name": name, "code": code,
-                "snapshot": snapshot_text, "rendered": rendered}
+        return {"dir": spec_dir, "name": name, "code": code, "rendered": rendered}
 
     def run_barrier(self, fx: dict, stub: DriverStub, update: bool = False,
                     allow_legacy: bool | None = None) -> tuple[int, str]:
@@ -204,13 +201,13 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
 
     # ------------------------ 合法 legacy 语料：默认 strict 未验证，不得声称全门绿
     def test_healthy_legacy_corpus_returns_unverified_status(self) -> None:
-        """编译/snapshot/render 全 0 且迹线合法：默认 strict 返回专用未验证状态码。
+        """编译、性质、渲染和旧迹线通过：默认仍返回未验证状态码。
 
         旧 v1 语料只标 unverified/legacy：既不得打印"全门绿"、也不得返回 0
         （调用方 barriers.py 只看退出码，rc 0 会被记成 PASS），且必须与门失败 1 区分。
         """
         fx = self.make_spec(traces=(("ok.trace", VALID_TRACE),))
-        stub = DriverStub(snapshot=(0, fx["snapshot"]), render=(0, fx["rendered"]))
+        stub = DriverStub()
         rc, out = self.run_barrier(fx, stub)
         self.assertEqual(rc, LEGACY_UNVERIFIED_RC,
                          f"默认 strict 下仅 legacy 证据必须返回未验证状态：rc={rc}\n{out}")
@@ -220,7 +217,7 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
     def test_check_semantics_allow_legacy_compat_returns_zero(self) -> None:
         """显式 allow_legacy=True 才兼容返回 0，且仍标 LEGACY/unverified（不得全门绿）。"""
         fx = self.make_spec(traces=(("ok.trace", VALID_TRACE),))
-        stub = DriverStub(snapshot=(0, fx["snapshot"]), render=(0, fx["rendered"]))
+        stub = DriverStub()
         try:
             rc, out = self.run_barrier(fx, stub, allow_legacy=True)
         except TypeError as exc:
@@ -233,7 +230,7 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
     def test_cli_default_strict_legacy_returns_unverified_status(self) -> None:
         """默认（strict）CLI：只有旧 v1 迹线证据 → 专用未验证非零状态码（3）。"""
         fx = self.make_spec(traces=(("ok.trace", VALID_TRACE),))
-        stub = DriverStub(snapshot=(0, fx["snapshot"]), render=(0, fx["rendered"]))
+        stub = DriverStub()
         rc, out = self.run_cli([str(fx["dir"])], stub)
         self.assertEqual(rc, LEGACY_UNVERIFIED_RC,
                          f"默认 strict CLI 应返回未验证状态：rc={rc}\n{out}")
@@ -242,7 +239,7 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
     def test_cli_allow_legacy_flag_returns_zero_and_labels_legacy(self) -> None:
         """显式 --allow-legacy 才兼容 rc 0，且输出仍标 LEGACY/unverified。"""
         fx = self.make_spec(traces=(("ok.trace", VALID_TRACE),))
-        stub = DriverStub(snapshot=(0, fx["snapshot"]), render=(0, fx["rendered"]))
+        stub = DriverStub()
         rc, out = self.run_cli([str(fx["dir"]), "--allow-legacy"], stub)
         self.assertEqual(rc, 0, out)
         self.assertRegex(out, LEGACY_HINT, f"--allow-legacy 未标注 legacy/unverified：\n{out}")
@@ -257,9 +254,8 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
             with self.subTest(flags=flags):
                 fx = self.make_spec(extra_machines=("model2",),
                                     traces=(("ok.trace", VALID_TRACE),))
-                # 第 1 台 snapshot 正常（legacy → 3，或 --allow-legacy 兼容 → 0），第 2 台 snapshot 崩 → 1
-                stub = DriverStub(snapshot=[(0, fx["snapshot"]), (1, "")],
-                                  render=(0, fx["rendered"]))
+                # 第一台通过性质检查，第二台的性质求值失败。
+                stub = DriverStub(properties=[(0, DEFAULT_PROPERTIES), (1, "")])
                 rc, out = self.run_cli([str(fx["dir"]), *flags], stub)
                 self.assertEqual(rc, 1,
                                  f"硬失败必须压过未验证（flags={flags}）：rc={rc}\n{out}")
@@ -270,7 +266,7 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
         只断言 repo/.tmp 前缀，不锁定 scratch 子目录名：生产换子目录名不算破坏。
         """
         fx = self.make_spec(traces=(("ok.trace", VALID_TRACE),))
-        stub = DriverStub(snapshot=(0, fx["snapshot"]), render=(0, fx["rendered"]))
+        stub = DriverStub()
         self.run_barrier(fx, stub)
         ghc = [cmd for mode, cmd, _ in stub.calls if mode == "ghc"]
         self.assertEqual(len(ghc), 1, stub.calls)
@@ -279,68 +275,84 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
         self.assertEqual(len(scratch), 1, f"编译目录不在 repo/.tmp 下：{ghc[0]}")
         self.assertFalse(pathlib.Path(scratch[0]).exists(), "屏障未清理临时编译目录")
 
-    # ----------------------------------------- --update-snapshot 的写前校验/落盘
-    def test_update_snapshot_invalid_render_leaves_files_untouched(self) -> None:
-        """--update-snapshot 必须两产物均 valid 才落盘：render 崩了不得半写快照。"""
-        fx = self.make_spec(snapshot_text="STATE OLD\n")
-        snap = fx["dir"] / "snapshots" / f"{fx['name']}.snap"
+    # ----------------------------------------- --update-rendered 的写前校验/落盘
+    def test_update_rendered_invalid_render_leaves_spec_untouched(self) -> None:
+        fx = self.make_spec()
         md = fx["dir"] / "spec.md"
-        before_snap = snap.read_text(encoding="utf-8")
-        before_md = md.read_text(encoding="utf-8")
-        stub = DriverStub(snapshot=(0, "STATE NEW\nPROP Liveness|PASS|0\n"), render=(1, ""))
-        rc, out = self.run_barrier(fx, stub, update=True)
+        before_md = md.read_bytes()
+        rc, out = self.run_cli([str(fx["dir"]), "--update-rendered"], DriverStub(render=(1, "")))
         self.assertNotEqual(rc, 0, out)
-        self.assertEqual(snap.read_text(encoding="utf-8"), before_snap, "render 崩了仍写了快照")
-        self.assertEqual(md.read_text(encoding="utf-8"), before_md, "render 崩了仍改了 spec.md")
+        self.assertEqual(md.read_bytes(), before_md)
+        self.assertFalse((fx["dir"] / "snapshots").exists())
 
-    def test_update_snapshot_writes_both_when_valid(self) -> None:
-        """--update-snapshot 两产物 valid 时同时落盘，且更新锁用完清理。"""
-        fx = self.make_spec(snapshot_text="STATE OLD\n", rendered="")
-        stub = DriverStub(
-            snapshot=(0, "STATE NEW\nPROP Liveness|PASS|0\n"),
-            render=(0, "stateDiagram-v2\n  A --> B"),
-        )
-        rc, out = self.run_barrier(fx, stub, update=True)
+    def test_update_rendered_writes_only_view(self) -> None:
+        fx = self.make_spec()
+        updated = "stateDiagram-v2\n  A --> B"
+        rc, out = self.run_cli([str(fx["dir"]), "--update-rendered"],
+                               DriverStub(render=(0, updated)))
         self.assertEqual(rc, 0, out)
-        snap = fx["dir"] / "snapshots" / f"{fx['name']}.snap"
-        self.assertEqual(snap.read_text(encoding="utf-8"),
-                         "STATE NEW\nPROP Liveness|PASS|0\n")
-        self.assertIn("stateDiagram-v2\n  A --> B",
-                      (fx["dir"] / "spec.md").read_text(encoding="utf-8"))
+        self.assertIn(updated, (fx["dir"] / "spec.md").read_text(encoding="utf-8"))
+        self.assertFalse((fx["dir"] / "snapshots").exists())
         self.assertEqual(list((barrier.REPO_ROOT / ".tmp").glob("**/barrier-*.lock")), [],
                          "更新锁未清理")
 
-    # ------------------------------------------------- 编译成功但 snapshot 异常
-    def test_snapshot_driver_nonzero_exit_must_fail(self) -> None:
-        """snapshot 进程非零退出必须 fail-closed——即使它吐出的文本与快照一字不差。
+    def test_multimachine_update_failure_leaves_every_view_unchanged(self) -> None:
+        fx = self.make_spec(extra_machines=("second",))
+        markdown = fx["dir"] / "spec.md"
+        previous = markdown.read_bytes()
+        stub = DriverStub(render=[(0, "stateDiagram-v2\n  A --> B"), (2, "")])
+        code, output = self.run_cli([str(fx["dir"]), "--update-rendered"], stub)
+        self.assertEqual(code, 1, output)
+        self.assertEqual(markdown.read_bytes(), previous)
 
-        （回归：eval_sem 曾丢弃 returncode，崩溃输出碰巧合法就被当成成功。）
-        """
+    def test_allow_legacy_requires_the_view_anchor(self) -> None:
+        fx = self.make_spec(traces=(("good.trace", VALID_TRACE),))
+        markdown = fx["dir"] / "spec.md"
+        markdown.write_text(markdown.read_text(encoding="utf-8").split("<!-- RENDERED:")[0], encoding="utf-8")
+        code, output = self.run_cli([str(fx["dir"]), "--allow-legacy"], DriverStub())
+        self.assertEqual(code, LEGACY_UNVERIFIED_RC, output)
+        self.assertIn("锚点区块", output)
+
+    def test_wait_timeout_does_not_remove_live_lock(self) -> None:
+        with barrier.update_lock(self.work):
+            lock, = barrier.SCRATCH_ROOT.glob("barrier-*.lock")
+            os.utime(lock, (1, 1))
+            with self.assertRaisesRegex(TimeoutError, "等待更新锁超时"):
+                with barrier.update_lock(self.work, timeout=0):
+                    self.fail("等待者抢占了仍在使用的锁")
+            self.assertTrue(lock.is_file())
+        self.assertFalse(lock.exists())
+
+    def test_failed_atomic_write_cleans_temporary_file(self) -> None:
+        target = self.work / "spec.md"
+        target.write_text("现行正文\n", encoding="utf-8")
+        with mock.patch.object(barrier.os, "replace", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                barrier.atomic_write_text(target, "更新正文\n")
+        self.assertEqual(target.read_text(encoding="utf-8"), "现行正文\n")
+        self.assertEqual(list(self.work.glob(".spec.md.tmp*")), [])
+
+    # ------------------------------------------------- 编译成功但性质求值异常
+    def test_properties_driver_nonzero_exit_must_fail(self) -> None:
+        """即使驱动给出合法性质行，非零退出仍然失败。"""
         fx = self.make_spec(traces=(("ok.trace", VALID_TRACE),))
-        rc, out = self.run_barrier(fx, DriverStub(
-            snapshot=(3, fx["snapshot"]), render=(0, fx["rendered"])))
-        self.assertNotEqual(
-            rc, 0,
-            f"snapshot 进程非零退出却判通过（eval_sem 忽略 returncode）：rc={rc}\n{out}",
-        )
+        rc, out = self.run_barrier(fx, DriverStub(properties=(3, DEFAULT_PROPERTIES)))
+        self.assertEqual(rc, 1, out)
 
-    def test_snapshot_driver_empty_output_must_fail(self) -> None:
-        """snapshot 空输出（rc 0 或非零）都不能被当成通过。"""
+    def test_properties_driver_empty_output_must_fail(self) -> None:
+        """性质求值空输出（rc 0 或非零）都不能被当成通过。"""
         for rc_in in (0, 3):
-            with self.subTest(snapshot_rc=rc_in):
+            with self.subTest(driver_rc=rc_in):
                 fx = self.make_spec(traces=(("ok.trace", VALID_TRACE),))
-                rc, out = self.run_barrier(fx, DriverStub(
-                    snapshot=(rc_in, ""), render=(0, fx["rendered"])))
-                self.assertNotEqual(rc, 0, out)
-                # 空输出既可在求值门直接拦下，也可落到性质门（无 PROP 行）——都必须非零。
-                self.assertRegex(out, r"求值门|性质门")
+                rc, out = self.run_barrier(fx, DriverStub(properties=(rc_in, "")))
+                self.assertEqual(rc, 1, out)
+                self.assertIn("性质门", out)
 
     # ------------------------------------------------------------- render 异常
     def test_render_driver_nonzero_exit_must_fail(self) -> None:
         """render 进程非零退出必须 fail-closed；空 stdout 恰好与空围栏相等时更危险。"""
         fx = self.make_spec(rendered="", traces=(("ok.trace", VALID_TRACE),))
-        rc, out = self.run_barrier(fx, DriverStub(
-            snapshot=(0, fx["snapshot"]), render=(1, "")))
+        rc, out = self.run_barrier(fx, DriverStub(render=(1, "")))
         self.assertNotEqual(
             rc, 0,
             f"render 进程非零退出却判通过（空输出与空围栏比较相等）：rc={rc}\n{out}",
@@ -350,8 +362,7 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
     def test_tracecheck_driver_nonzero_exit_must_fail(self) -> None:
         """tracecheck 进程非零退出（崩溃、无 FAIL 行）必须 fail-closed。"""
         fx = self.make_spec(traces=(("ok.trace", VALID_TRACE),))
-        rc, out = self.run_barrier(fx, DriverStub(
-            snapshot=(0, fx["snapshot"]), render=(0, fx["rendered"]), tracecheck=(2, "")))
+        rc, out = self.run_barrier(fx, DriverStub(tracecheck=(2, "")))
         self.assertNotEqual(
             rc, 0,
             f"tracecheck 进程非零退出却判通过（只按 stdout 里有无 FAIL 判定）：rc={rc}\n{out}",
@@ -361,19 +372,16 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
         """tracecheck 打印 FAIL 反例行时必须失败（既有正确行为，锁住）。"""
         fx = self.make_spec(traces=(("bad.trace", VALID_TRACE),))
         rc, out = self.run_barrier(fx, DriverStub(
-            snapshot=(0, fx["snapshot"]), render=(0, fx["rendered"]),
             tracecheck=(0, "FAIL #1 id=s1 event=EvStep expected=Done got=Other\n")))
         self.assertNotEqual(rc, 0, out)
 
     # ------------------------------------------------------------------ 超时
     def test_hung_driver_must_fail_closed_not_escape(self) -> None:
         """任一 driver 进程挂起都必须以非零结果收场，不得让 TimeoutExpired 逃出屏障。"""
-        for mode in ("ghc", "snapshot", "render", "tracecheck"):
+        for mode in ("ghc", "properties", "render", "tracecheck"):
             with self.subTest(hung_mode=mode):
                 fx = self.make_spec(traces=(("ok.trace", VALID_TRACE),))
-                stub = DriverStub(
-                    snapshot=(0, fx["snapshot"]), render=(0, fx["rendered"]),
-                    raise_on=(mode,))
+                stub = DriverStub(raise_on=(mode,))
                 try:
                     rc, out = self.run_barrier(fx, stub)
                 except subprocess.TimeoutExpired as exc:
@@ -386,9 +394,7 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
         for label, content in (("garbage", "not-a-trace\nrandom noise\n"), ("empty-file", "")):
             with self.subTest(corpus=label):
                 fx = self.make_spec(traces=(("legacy.trace", content),))
-                rc, out = self.run_barrier(fx, DriverStub(
-                    snapshot=(0, fx["snapshot"]), render=(0, fx["rendered"]),
-                    tracecheck=(0, "")))
+                rc, out = self.run_barrier(fx, DriverStub())
                 self.assertNotIn(
                     GREEN_CLAIM, out,
                     f"{label} 语料被当成全门绿（driver 对无法解析的语料静默返回空）：\n{out}",
@@ -401,8 +407,7 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
     def test_empty_legacy_corpus_must_not_claim_all_gates_green(self) -> None:
         """无任何迹线语料 = 无证据：不得打印全门绿，必须非零退出或明确标注 unverified。"""
         fx = self.make_spec(traces=())
-        rc, out = self.run_barrier(fx, DriverStub(
-            snapshot=(0, fx["snapshot"]), render=(0, fx["rendered"])))
+        rc, out = self.run_barrier(fx, DriverStub())
         self.assertNotIn(GREEN_CLAIM, out, f"无迹线语料却打印全门绿：\n{out}")
         self.assertTrue(
             rc != 0 or UNVERIFIED_HINT.search(out),
@@ -417,30 +422,23 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("编译门", out)
 
-    def test_snapshot_drift_must_fail(self) -> None:
-        """重新求值输出与已提交快照不一致 → 快照门失败。"""
-        fx = self.make_spec(
-            snapshot_text="STATE Start\nPROP Liveness|PASS|0\n",
-            traces=(("ok.trace", VALID_TRACE),))
-        drifted = "STATE Start\nSTATE Stale\nPROP Liveness|PASS|0\n"
-        rc, out = self.run_barrier(fx, DriverStub(
-            snapshot=(0, drifted), render=(0, fx["rendered"])))
-        self.assertNotEqual(rc, 0, out)
+    def test_check_does_not_require_or_create_snapshots(self) -> None:
+        fx = self.make_spec(traces=(("ok.trace", VALID_TRACE),))
+        rc, out = self.run_cli([str(fx["dir"]), "--allow-legacy"], DriverStub())
+        self.assertEqual(rc, 0, out)
+        self.assertFalse((fx["dir"] / "snapshots").exists())
 
     def test_property_fail_line_must_fail(self) -> None:
-        """快照输出含 PROP …|FAIL| 反例行 → 性质门失败。"""
-        fail_snap = "STATE Start\nPROP Liveness|FAIL|1\n"
-        fx = self.make_spec(snapshot_text=fail_snap, traces=(("ok.trace", VALID_TRACE),))
-        rc, out = self.run_barrier(fx, DriverStub(
-            snapshot=(0, fail_snap), render=(0, fx["rendered"])))
-        self.assertNotEqual(rc, 0, out)
+        """性质求值含 PROP …|FAIL| 反例行 → 性质门失败。"""
+        fx = self.make_spec(traces=(("ok.trace", VALID_TRACE),))
+        rc, out = self.run_barrier(fx, DriverStub(properties=(0, "PROP Liveness|FAIL|1\n")))
+        self.assertEqual(rc, 1, out)
         self.assertIn("性质门", out)
 
     def test_render_view_drift_must_fail(self) -> None:
         """render 输出与 spec.md 的 RENDERED 围栏不一致 → 视图门失败。"""
         fx = self.make_spec(traces=(("ok.trace", VALID_TRACE),))
-        rc, out = self.run_barrier(fx, DriverStub(
-            snapshot=(0, fx["snapshot"]), render=(0, "stateDiagram-v2\n    STATE CHANGED\n")))
+        rc, out = self.run_barrier(fx, DriverStub(render=(0, "stateDiagram-v2\n    STATE CHANGED\n")))
         self.assertNotEqual(rc, 0, out)
 
 

@@ -8,7 +8,7 @@
   - manifest schema 完整性
   - 必需章节、元信息、模糊词、补丁标记
   - REQ ID 唯一性
-  - 决策 ID 范围新鲜度与 term 出现约束
+  - §9 决策 ID 与清单一致、范围新鲜度与术语出现约束
   - 代码契约 pattern 与旧契约零命中
   - 测试锚点真实存在（authoritative 状态强制，draft 状态仅告警）
 
@@ -22,11 +22,38 @@ import json
 import pathlib
 import re
 import sys
+from collections import Counter
+from collections.abc import Iterator
+
+from spec_markdown import MarkdownDocument, marked_fences, scan
 
 DEFAULT_MANIFEST = "audit_manifest.json"
 
+_STATUS_HEADER = re.compile(
+    r"^[ \t]*\*\*状态(?:[:：]\*\*|\*\*[ \t]*[:：])[ \t]*(.*)$", re.MULTILINE
+)
+_STATUS_VALUE = re.compile(
+    r"(draft|authoritative)(?:[ \t]*[（(][^）)\n]*[）)])?[ \t]*", re.IGNORECASE
+)
 _ID_BOUNDARY_L = r"(?<![A-Za-z0-9_])"
 _ID_BOUNDARY_R = r"(?![A-Za-z0-9_])"
+_SCOPE_TITLE = re.compile(
+    r"1\.\d+[ \t]+(目标|非目标)(?:[ \t]*[（(][^\n]*[）)])?",
+)
+_GOAL_ID = re.compile(_ID_BOUNDARY_L + r"GOAL-\d+" + _ID_BOUNDARY_R)
+_SCOPE_ITEM = re.compile(r"-[ \t]+(?!(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$))\S.*")
+_MERMAID_PREAMBLE = re.compile(
+    r"\A\s*(?:---[ \t]*\r?\n.*?^---[ \t]*\r?\n)?"
+    r"(?:\s+|%%\{.*?\}%%|%%[^\r\n]*)*",
+    re.DOTALL | re.MULTILINE,
+)
+_STATE_DIAGRAM = re.compile(r"stateDiagram(?:-v2)?(?=\s|;|$)")
+_TABLE_DELIMITER = re.compile(r":?-+:?")
+_TABLE_BLOCK = re.compile(r"^ {0,3}(?:>|#{1,6}(?:[ \t]|$)|(?:[-+*]|\d{1,9}[.)])[ \t])")
+_DECISION_ID = re.compile(r"D\d{2}")
+_INPUT_MATRIX_TITLE = re.compile(
+    r"(?:\d+(?:\.\d+)*\.?[ \t]+)?外部输入域矩阵(?:[ \t]*[（(][^\n]*[）)])?"
+)
 
 
 def _count_errors(count: object) -> list[str]:
@@ -65,6 +92,30 @@ def _sections_errors(label: str, sections: object) -> list[str]:
         if not isinstance(section, str) or not re.fullmatch(r"\*|[1-9][0-9]*", section):
             errors.append(f"{label} 元素必须是章节号或 '*'")
             break
+    return errors
+
+
+def _pattern_errors(label: str, pattern: object) -> list[str]:
+    if not isinstance(pattern, str):
+        return [f"{label} 必须是字符串"]
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        return [f"{label} 正则非法: {exc}"]
+    return []
+
+
+def _glob_errors(label: str, globs: object) -> list[str]:
+    if not isinstance(globs, list):
+        return [f"{label} 必须是字符串 list"]
+    errors = []
+    for index, glob in enumerate(globs):
+        if not isinstance(glob, str) or not glob or "\0" in glob:
+            errors.append(f"{label}[{index}] 必须是非空路径模式")
+        elif pathlib.Path(glob).anchor:
+            errors.append(f"{label}[{index}] 必须使用相对 repo_root 的路径模式")
+        elif not pathlib.Path(glob).parts:
+            errors.append(f"{label}[{index}] 必须包含相对 repo_root 的路径模式")
     return errors
 
 
@@ -135,13 +186,11 @@ def _validate_manifest(manifest: dict) -> list[str]:
                     if not isinstance(occ, dict):
                         errors.append(f"{label} 必须是对象")
                         continue
-                    for occ_key in ("pattern", "count", "sections", "reason"):
-                        if occ_key not in occ:
-                            errors.append(f"{label} 缺少键: {occ_key}")
-                    if isinstance(occ.get("reason"), str) and not occ["reason"].strip():
+                    errors.extend(_pattern_errors(f"{label}.pattern", occ.get("pattern")))
+                    if not isinstance(occ.get("reason"), str) or not occ["reason"].strip():
                         errors.append(f"{label}.reason 必须是非空字符串")
                     errors.extend(_count_errors(occ.get("count")))
-                    errors.extend(_sections_errors(label, occ.get("sections")))
+                    errors.extend(_sections_errors(f"{label}.sections", occ.get("sections")))
         latest = manifest.get("latest_decision")
         if isinstance(latest, int) and latest >= 1:
             expected = [f"D{i:02d}" for i in range(1, latest + 1)]
@@ -157,18 +206,8 @@ def _validate_manifest(manifest: dict) -> list[str]:
             if not isinstance(contract, dict):
                 errors.append(f"{label} 必须是对象")
                 continue
-            for contract_key in ("pattern", "source_globs"):
-                if contract_key not in contract:
-                    errors.append(f"{label} 缺少键: {contract_key}")
-            if isinstance(contract.get("pattern"), str):
-                try:
-                    re.compile(contract["pattern"])
-                except re.error as exc:
-                    errors.append(f"{label}.pattern 正则非法: {exc}")
-            if isinstance(contract.get("source_globs"), list):
-                for glob_pattern in contract["source_globs"]:
-                    if not isinstance(glob_pattern, str):
-                        errors.append(f"{label}.source_globs 元素必须是字符串")
+            errors.extend(_pattern_errors(f"{label}.pattern", contract.get("pattern")))
+            errors.extend(_glob_errors(f"{label}.source_globs", contract.get("source_globs")))
             count = contract.get("count", 1)
             errors.extend(_count_errors(count))
     anchors = manifest.get("test_anchors", [])
@@ -180,8 +219,9 @@ def _validate_manifest(manifest: dict) -> list[str]:
             if "name" not in anchor or not isinstance(anchor["name"], str) \
                     or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", anchor["name"]):
                 errors.append(f"test_anchors[{index}].name 必须是合法函数标识符")
-            if "source_globs" not in anchor or not isinstance(anchor["source_globs"], list):
-                errors.append(f"test_anchors[{index}].source_globs 必须是 list")
+            errors.extend(_glob_errors(f"test_anchors[{index}].source_globs", anchor.get("source_globs")))
+            if not isinstance(anchor.get("required", True), bool):
+                errors.append(f"test_anchors[{index}].required 必须是布尔值")
     barriers = manifest.get("barriers", [])
     if isinstance(barriers, list):
         for index, barrier in enumerate(barriers):
@@ -191,110 +231,240 @@ def _validate_manifest(manifest: dict) -> list[str]:
             if not isinstance(barrier.get("name"), str) or not barrier["name"].strip():
                 errors.append(f"barriers[{index}].name 必须是非空字符串")
             command = barrier.get("command")
-            if not isinstance(command, list) or not command \
-                    or not all(isinstance(part, str) for part in command):
-                errors.append(f"barriers[{index}].command 必须是非空字符串 list")
+            if (not isinstance(command, list) or not command
+                    or not all(isinstance(part, str) for part in command) or not command[0].strip()):
+                errors.append(f"barriers[{index}].command 必须包含可执行命令及字符串参数")
     return errors
 
 
-def _mask_fenced_blocks(text: str) -> str:
-    """把 CommonMark 代码围栏内容替换为等长空格，避免术语检查误扫代码。"""
-    out: list[str] = []
-    in_fence = False
-    marker = ""
-    opener_len = 0
-    for line in text.splitlines(keepends=True):
-        if in_fence:
-            closer = re.match(r"^ {0,3}(`+|~+)[ \t]*$", line)
-            if closer and closer.group(1)[0] == marker \
-                    and len(closer.group(1)) >= opener_len:
-                in_fence = False
-                marker = ""
-                opener_len = 0
-            out.append(" " * len(line))
-            continue
-        opener = re.match(r"^ {0,3}(`+|~+)(.*)$", line)
-        is_fence = bool(opener) and len(opener.group(1)) >= 3
-        if is_fence and opener.group(1)[0] == "`" and "`" in opener.group(2):
-            is_fence = False
-        if is_fence:
-            in_fence = True
-            marker = opener.group(1)[0]
-            opener_len = len(opener.group(1))
-            out.append(" " * len(line))
-        else:
-            out.append(line)
-    return "".join(out)
+def _check_embedded_blocks(document: MarkdownDocument) -> list[str]:
+    """检查模型、专用围栏和生成图之间的对应关系。
 
-
-def _check_state_diagrams(raw_text: str) -> list[str]:
-    """stateDiagram 必须落在同名语义及标签对应的生成围栏内。
-
-    flowchart 等非状态图不检查。检查用未掩码原文，因为术语扫描会抹掉围栏内容。
+    检查实际渲染的状态图，也检查引用和列表中的 Mermaid 围栏。
     """
     errors: list[str] = []
-    rendered = list(re.finditer(
-        r"<!--\s*(RENDERED|RENDERED-ORACLE):(\S+)\s+BEGIN\s*-->(.*?)<!--\s*\1:\2\s+END\s*-->",
-        raw_text,
-        re.DOTALL,
-    ))
-    spans = [(m.start(), m.end(), m.group(1), m.group(2)) for m in rendered]
-    fence_re = re.compile(
-        r"^ {0,3}(`{3,})mermaid[^\n]*\n((?:(?! {0,3}\1[ \t]*$)[^\n]*\n)*) {0,3}\1[ \t]*$",
-        re.DOTALL | re.MULTILINE,
-    )
-    seen: set[tuple[str, str]] = set()
-    for block in rendered:
-        kind, name = block.group(1), block.group(2)
-        if (kind, name) in seen:
-            errors.append(f"{kind}:{name} 生成围栏重复")
-        seen.add((kind, name))
-        contents = list(fence_re.finditer(block.group(3)))
-        if len(contents) != 1 or contents[0].group(0).strip() != block.group(3).strip():
-            errors.append(f"{kind}:{name} 必须只包含一个 Mermaid 围栏")
-    for fence in fence_re.finditer(raw_text):
-        if not re.search(r"stateDiagram", fence.group(2)):
+    rendered_starts: set[int] = set()
+    named_fences: Counter[tuple[str, str]] = Counter()
+    for fence in document.fences:
+        kind, _, name = fence.language.partition(":")
+        if kind not in {"LABEL", "ORACLE-LABEL", "ORACLE-ERRMAP"} or not name:
             continue
-        if any(start <= fence.start() < end for start, end, _, _ in spans):
+        named_fences[kind, name] += 1
+        if named_fences[kind, name] == 2:
+            errors.append(f"{fence.language} 围栏重复")
+        if not fence.closed:
+            errors.append(f"{fence.language} 围栏未关闭（第 {fence.line} 行）")
+
+    for model_kind, label_kind, rendered_kind in (
+        ("SEMANTICS", "LABEL", "RENDERED"),
+        ("ORACLE", "ORACLE-LABEL", "RENDERED-ORACLE"),
+    ):
+        try:
+            models = marked_fences(document, model_kind, "haskell")
+        except ValueError as exc:
+            errors.append(str(exc))
+            models = None
+        if models is not None:
+            kinds = {label_kind, "ORACLE-ERRMAP"} if model_kind == "ORACLE" else {label_kind}
+            for kind, name in named_fences:
+                if kind in kinds and name not in models:
+                    errors.append(f"{kind}:{name} 没有同名 {model_kind} 块")
+        try:
+            rendered = marked_fences(document, rendered_kind, "mermaid")
+        except ValueError as exc:
+            errors.append(str(exc))
             continue
-        line = raw_text[:fence.start()].count("\n") + 1
-        errors.append(f"手绘 stateDiagram 不在 RENDERED 围栏内（第 {line} 行）")
-    for _, _, kind, name in spans:
-        semantic = "SEMANTICS" if kind == "RENDERED" else "ORACLE"
-        label = "LABEL" if kind == "RENDERED" else "ORACLE-LABEL"
-        semantic_block = (r"<!--\s*" + semantic + ":" + re.escape(name) +
-                          r"\s+BEGIN\s*-->\s*\n```haskell[ \t]*\n.*?^```[ \t]*\n\s*"
-                          r"<!--\s*" + semantic + ":" + re.escape(name) + r"\s+END\s*-->")
-        if not re.search(semantic_block, raw_text, re.DOTALL | re.MULTILINE):
-            errors.append(f"{kind}:{name} 没有同名 {semantic} 块")
-        label_block = r"^```" + label + ":" + re.escape(name) + r"[ \t]*\n.*?^```[ \t]*$"
-        if not re.search(label_block, raw_text, re.DOTALL | re.MULTILINE):
-            errors.append(f"{kind}:{name} 没有同名 {label} 块")
+        for name, fence in rendered.items():
+            rendered_starts.add(fence.start)
+            if models is not None and name not in models:
+                errors.append(f"{rendered_kind}:{name} 没有同名 {model_kind} 块")
+            if not named_fences[label_kind, name]:
+                errors.append(f"{rendered_kind}:{name} 没有同名 {label_kind} 块")
+
+    for fence in (*document.fences, *document.nested_fences):
+        mermaid = fence.language in {"mermaid", "{mermaid}"} or (
+            fence.info.startswith("{") and fence.info.endswith("}")
+            and ".mermaid" in fence.info[1:-1].split()
+        )
+        if not mermaid or fence.start in rendered_starts:
+            continue
+        body = fence.body(document.text)
+        if _STATE_DIAGRAM.match(body, _MERMAID_PREAMBLE.match(body).end()):
+            errors.append(f"手绘 stateDiagram 不在 RENDERED 围栏内（第 {fence.line} 行）")
     return errors
 
 
-def _section_spans(masked: str) -> tuple[list[tuple[str, int, int]], list[str]]:
+def _check_scope_format(document: MarkdownDocument) -> list[str]:
+    """检查目标和非目标小节是否存在、每行一项且没有 GOAL 编号。"""
+    errors = []
+    seen = set()
+    for index, heading in enumerate(document.headings):
+        if heading.level != 3 or (scope := _SCOPE_TITLE.fullmatch(heading.title)) is None:
+            continue
+        title = scope[1]
+        seen.add(title)
+        end = next((following.start for following in document.headings[index + 1:]
+                    if following.level <= 3), len(document.text))
+        if _GOAL_ID.search(document.visible_text, heading.end, end):
+            errors.append(f"{title}不得使用 GOAL 编号。")
+
+        # 代码围栏不是条目，不能因标记被掩码而漏检。
+        lines = [line for line in document.uncommented_text[heading.end:end].splitlines()
+                 if line.strip()]
+        if not lines or any(not _SCOPE_ITEM.fullmatch(line) for line in lines):
+            errors.append(f"{title}必须每行一个以 `- ` 开头的项目，不得续行或嵌套。")
+    for title in ("目标", "非目标"):
+        if title not in seen:
+            errors.append(f"缺少小节: {title}")
+    return errors
+
+
+def _section_spans(document: MarkdownDocument) -> tuple[list[tuple[str, int, int]], list[str]]:
     """返回 (章节区间, 标题列表)。标题形如 '1. 背景与目标'。"""
-    spans: list[tuple[str, int, int]] = []
-    headings: list[str] = []
-    offset = 0
-    for line in masked.splitlines(keepends=True):
-        match = re.match(r"^##\s+(\d+\..+?)\s*$", line.strip())
-        if match:
-            spans.append((match.group(1), offset, len(masked)))
-            headings.append(match.group(1))
-        offset += len(line)
-    for index, (heading, start, _) in enumerate(spans):
-        end = spans[index + 1][1] if index + 1 < len(spans) else len(masked)
-        spans[index] = (heading, start, end)
+    boundaries = [heading for heading in document.headings if heading.level <= 2]
+    spans = []
+    headings = []
+    for index, heading in enumerate(boundaries):
+        if heading.level != 2:
+            continue
+        end = boundaries[index + 1].start if index + 1 < len(boundaries) else len(document.text)
+        spans.append((heading.title, heading.start, end))
+        headings.append(heading.title)
     return spans, headings
+
+
+def _section_number(title: str) -> str:
+    number, dot, _ = title.partition(".")
+    return number if dot and number.isdecimal() else "0"
 
 
 def _section_at(spans: list[tuple[str, int, int]], offset: int) -> str:
     for heading, start, end in spans:
         if start <= offset < end:
-            return heading.split(".", 1)[0]
+            return _section_number(heading)
     return "0"
+
+
+def _check_required_sections(headings: list[str], required: list[str]) -> list[str]:
+    errors = []
+    counts = Counter(headings)
+    numbers = Counter(_section_number(heading) for heading in headings)
+    for title in required:
+        if counts[title] == 0:
+            errors.append(f"缺少必需章节: ## {title}")
+        elif counts[title] > 1:
+            errors.append(f"必需章节重复: ## {title}")
+        elif (number := _section_number(title)) != "0" and numbers[number] > 1:
+            errors.append(f"必需章节的编号重复: §{number}")
+    observed = [heading for heading in headings if heading in required]
+    if not errors and observed != required:
+        errors.append("必需章节顺序与 manifest 的 required_sections 不一致")
+    return errors
+
+
+def _table_cells(line: str) -> list[str]:
+    """拆分 GFM 表格行，保留内容中的转义竖线。"""
+    line = line.strip()
+    separators = [match.start() for match in re.finditer(r"\\.|(?P<pipe>\|)", line)
+                  if match["pipe"]]
+    if not separators:
+        return []
+    boundaries = [-1, *separators, len(line)]
+    cells = [line[start + 1:end].strip() for start, end in zip(boundaries, boundaries[1:])]
+    if separators[0] == 0:
+        cells.pop(0)
+    if separators[-1] == len(line) - 1:
+        cells.pop()
+    return cells
+
+
+def _table_ids(body: str, token: str) -> Iterator[str]:
+    """提取真实 GFM 表格首列中的 ID（支持省略两侧竖线）。"""
+    cell_id = re.compile(r"(?P<mark>`+|\*\*|__)?(?P<id>" + token + r")(?(mark)(?P=mark))")
+    header: list[str] = []
+    in_table = False
+    for line in body.splitlines():
+        if not line.strip() or _TABLE_BLOCK.match(line):
+            header = []
+            in_table = False
+            continue
+        cells = _table_cells(line)
+        if in_table:
+            if len(cells) >= 2 and cells[1] and (match := cell_id.fullmatch(cells[0])):
+                yield match["id"]
+        elif len(header) >= 2 and len(header) == len(cells) and all(
+                _TABLE_DELIMITER.fullmatch(cell) for cell in cells):
+            in_table = True
+        else:
+            header = cells
+
+
+def _check_requirements(masked: str, spans: list[tuple[str, int, int]],
+                        prefix: str, minimum: int) -> list[str]:
+    """只把 §4 以需求 ID 开头的条目算作定义，正文中的其他 ID 是引用。"""
+    token = re.escape(prefix) + r"\d+" + _ID_BOUNDARY_R
+    declaration = re.compile(
+        r"^[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+|"
+        r"#{1,6}[ \t]+(?:\d+(?:\.\d+)*\.?[ \t]+)?)?"
+        r"(?:`+|\*\*|__)?(" + token + r")", re.MULTILINE)
+    defined: Counter[str] = Counter()
+    for heading, start, end in spans:
+        if _section_number(heading) != "4":
+            continue
+        body = masked[start:end]
+        table_ids = list(_table_ids(body, token))
+        # 无前导竖线的表格行也匹配普通条目语法，只计一次。
+        table_only = re.compile(r"^[ \t]*(?:`+|\*\*|__)?(" + token
+                                + r")(?:`+|\*\*|__)?[ \t]*\|", re.MULTILINE)
+        non_table_definitions = Counter(declaration.findall(body)) - Counter(table_only.findall(body))
+        defined.update(non_table_definitions)
+        defined.update(table_ids)
+    mentioned = set(re.findall(_ID_BOUNDARY_L + token, masked))
+    duplicates = sorted(req_id for req_id, count in defined.items() if count > 1)
+    undefined = sorted(mentioned - defined.keys())
+
+    errors: list[str] = []
+    if len(defined) < minimum:
+        errors.append(f"需求 ID 至少定义 {minimum} 个，实际 {len(defined)} 个")
+    if duplicates:
+        errors.append(f"需求 ID 重复定义: {', '.join(duplicates)}")
+    if undefined:
+        errors.append(f"引用未定义需求 ID: {', '.join(undefined)}")
+    return errors
+
+
+def _check_decision_log(masked: str, spans: list[tuple[str, int, int]],
+                        decision_ids: list[str]) -> list[str]:
+    defined = Counter(
+        decision_id for title, start, end in spans if _section_number(title) == "9"
+        for decision_id in _table_ids(masked[start:end], _DECISION_ID.pattern)
+    )
+    errors = []
+    if missing := sorted(set(decision_ids) - defined.keys()):
+        errors.append(f"§9 决策日志缺少定义: {', '.join(missing)}")
+    if extra := sorted(defined.keys() - set(decision_ids)):
+        errors.append(f"§9 决策日志定义未登记在清单: {', '.join(extra)}")
+    if duplicate := sorted(decision_id for decision_id, count in defined.items() if count > 1):
+        errors.append(f"§9 决策日志重复定义: {', '.join(duplicate)}")
+    return errors
+
+
+def _check_metadata(header: str, terms: list[str]) -> list[str]:
+    fields = set()
+    for line in header.splitlines():
+        key, colon, value = line.replace("**", "").replace("：", ":", 1).partition(":")
+        if colon and value.strip():
+            fields.add(key.strip())
+    errors = []
+    for term in terms:
+        label = term.replace("**", "").strip()
+        if label.endswith((":", "：")):
+            found = label[:-1].strip() in fields
+        else:
+            found = term in header
+        if not found:
+            errors.append(f"元信息缺失: {term}")
+    return errors
 
 
 def _bounded_findall(text: str, term: str) -> list[re.Match]:
@@ -332,19 +502,18 @@ def _check_occurrences(label: str, occurrences: list, masked: str,
                        whitelist_spans: list[tuple[int, int]],
                        expect_zero: bool) -> list[str]:
     errors: list[str] = []
+    known_sections = {_section_number(title) for title, _, _ in spans}
     for index, occurrence in enumerate(occurrences):
-        if not isinstance(occurrence, dict):
+        pattern = occurrence["pattern"]
+        count = occurrence["count"]
+        sections = occurrence["sections"]
+        missing = set(sections) - known_sections - {"*"}
+        if missing:
+            names = ", ".join(f"§{section}" for section in sorted(missing, key=int))
+            errors.append(f"{label}[{index}].sections 引用不存在的章节: {names}")
             continue
-        pattern = occurrence.get("pattern", "")
-        count = occurrence.get("count", 1)
-        sections = occurrence.get("sections", ["*"])
-        try:
-            compiled = re.compile(pattern)
-        except re.error:
-            continue
-        matches = list(compiled.finditer(masked))
         selected = []
-        for match in matches:
+        for match in re.finditer(pattern, masked):
             if whitelist_spans and _contains_whitelisted(match, whitelist_spans):
                 continue
             section = _section_at(spans, match.start())
@@ -360,10 +529,14 @@ def _check_occurrences(label: str, occurrences: list, masked: str,
     return errors
 
 
-def _search_source_files(repo_root: pathlib.Path, globs: list[str], pattern: str) -> tuple[int, list[pathlib.Path]]:
+def _search_source_files(
+    repo_root: pathlib.Path, globs: list[str], pattern: str,
+) -> tuple[int, list[pathlib.Path], int, list[pathlib.Path]]:
     compiled = re.compile(pattern)
     total = 0
     files: list[pathlib.Path] = []
+    scanned = 0
+    unreadable: list[pathlib.Path] = []
     for glob_pattern in globs:
         for path in sorted(repo_root.glob(glob_pattern)):
             if not path.is_file():
@@ -371,16 +544,19 @@ def _search_source_files(repo_root: pathlib.Path, globs: list[str], pattern: str
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
+                unreadable.append(path)
                 continue
+            scanned += 1
             found = len(compiled.findall(text))
             if found:
                 total += found
                 files.append(path)
-    return total, files
+    return total, files, scanned, unreadable
 
-def _check_input_matrix(masked: str) -> list[str]:
+def _check_input_matrix(document: MarkdownDocument) -> list[str]:
     """G6：外部输入域矩阵节存在性检查（存量 spec 缺失仅 warning，渐进收敛）。"""
-    if "外部输入域矩阵" in masked:
+    if any(heading.level >= 2 and _INPUT_MATRIX_TITLE.fullmatch(heading.title)
+           for heading in document.headings):
         return []
     return ["外部输入域矩阵节缺失（G6：存量 spec 下一次行为变更时必须补齐；新建 spec 必须有）"]
 
@@ -397,15 +573,17 @@ def _check_contracts(label: str, contracts: list, repo_root: pathlib.Path,
         pattern = contract.get("pattern", "")
         globs = contract.get("source_globs", [])
         count = contract.get("count", 1)
-        try:
-            actual, files = _search_source_files(repo_root, globs, pattern)
-        except re.error:
-            continue
+        actual, files, scanned, unreadable = _search_source_files(repo_root, globs, pattern)
         message: str | None = None
         if expect_zero:
             if actual:
                 names = ", ".join(str(path.relative_to(repo_root)) for path in files[:5])
                 message = f"{label}[{index}] 旧契约 pattern 必须零命中，实际 {actual} 次: {names}"
+            elif unreadable:
+                names = ", ".join(str(path.relative_to(repo_root)) for path in unreadable[:5])
+                message = f"{label}[{index}] 无法核对旧契约，源码不可读: {names}"
+            elif not scanned:
+                message = f"{label}[{index}] source_globs 未扫描到源码，无法核对旧契约"
         else:
             problem = _count_matches(count, actual)
             if problem:
@@ -542,9 +720,30 @@ def _rust_test_fn_pattern(name: str) -> re.Pattern[str]:
     )
 
 
+_GO_NON_CODE = re.compile(
+    r"//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|`[^`]*(?:`|\Z)"
+    r"""|"(?:\\[^\n]|[^"\\\n])*"|'(?:\\[^\n]|[^'\\\n])*'"""
+)
+
+
+def _go_test_fn_pattern(name: str) -> re.Pattern[str] | None:
+    """匹配 Go 测试入口的声明形状，实际可运行性由屏障命令验证。"""
+    for prefix, arg_type in (("Test", "T"), ("Benchmark", "B"), ("Fuzz", "F")):
+        suffix = name.removeprefix(prefix)
+        if suffix == name or (suffix and suffix[0].islower()):
+            continue
+        return re.compile(
+            rf"^[ \t]*func[ \t]+{re.escape(name)}\s*\(\s*"
+            rf"(?:[^\W\d]\w*\s*)?\*\s*(?:[^\W\d]\w*\s*\.\s*)?{arg_type}"
+            r"\s*,?\s*\)[ \t]*\{",
+            re.MULTILINE,
+        )
+    return None
+
+
 def _test_anchor_count(repo_root: pathlib.Path, globs: list[str], name: str) -> int:
-    """统计测试锚点：*.rs 只认真实 `#[test]` 函数声明，其它文件沿用 Go `func 名称(`。"""
-    go_pattern = re.compile(rf"func\s+{re.escape(name)}\s*\(")
+    """统计 Rust 测试声明和 Go _test.go 中的测试入口，排除注释及字面量。"""
+    go_pattern = _go_test_fn_pattern(name)
     rust_pattern: re.Pattern[str] | None = None
     total = 0
     for glob_pattern in globs:
@@ -559,8 +758,9 @@ def _test_anchor_count(repo_root: pathlib.Path, globs: list[str], name: str) -> 
                 if rust_pattern is None:
                     rust_pattern = _rust_test_fn_pattern(name)
                 total += len(rust_pattern.findall(_mask_rust_comments_and_strings(text)))
-            else:
-                total += len(go_pattern.findall(text))
+            elif go_pattern is not None and path.name.endswith("_test.go"):
+                masked = _GO_NON_CODE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), text)
+                total += len(go_pattern.findall(masked))
     return total
 
 
@@ -583,45 +783,79 @@ def _check_test_anchors(anchors: list, repo_root: pathlib.Path,
                 warnings.append(message + "（draft/非必需，暂不阻断）")
 
 
-def run_audit(manifest_path: str | pathlib.Path) -> tuple[list[str], list[str]]:
-    manifest_path = pathlib.Path(manifest_path).resolve()
+def load_audit_inputs(manifest_path: pathlib.Path) -> tuple[dict, str, pathlib.Path]:
+    """读取审计器和屏障共用的清单、正文及仓库根目录。"""
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except OSError as exc:
-        return [f"无法读取 manifest: {exc}"], []
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"无法读取 manifest: {exc}") from exc
     except json.JSONDecodeError as exc:
-        return [f"manifest JSON 非法: {exc}"], []
+        raise ValueError(f"manifest JSON 非法: {exc}") from exc
 
-    errors: list[str] = _validate_manifest(manifest)
-    warnings: list[str] = []
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest 必须是 JSON 对象")
+    errors = _validate_manifest(manifest)
     if errors:
-        return errors, warnings
+        raise ValueError("\n".join(errors))
 
     base_dir = manifest_path.parent
     spec_file = (base_dir / manifest["spec_file"]).resolve()
     repo_root = (base_dir / manifest["repo_root"]).resolve()
+    if manifest.get("audit_baseline") in ("g0-design-v1", "g0-design-v2") and base_dir.match("docs/specs/*/tools"):
+        if spec_file == (base_dir / "spec.md").resolve() or repo_root == base_dir.parents[1]:
+            raise ValueError("v1/v2 审计清单仍指向旧模板路径，请核对 spec_file 和 repo_root 的实际入口")
     try:
-        raw_text = spec_file.read_text(encoding="utf-8")
-    except OSError as exc:
-        return [f"无法读取 spec: {exc}"], warnings
+        spec_text = spec_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"无法读取 spec: {exc}") from exc
+    return manifest, spec_text, repo_root
 
-    errors.extend(_check_state_diagrams(raw_text))
-    masked = _mask_fenced_blocks(raw_text)
-    spans, headings = _section_spans(masked)
 
-    view = re.search(r"^### 1\.0 设计图景[^\S\n]*\n(.*?)(?=^#{1,3} |\Z)",
-                     masked, re.MULTILINE | re.DOTALL)
-    if not view or not view.group(1).strip():
-        errors.append("缺少设计图景正文: ### 1.0 设计图景")
+def check_acceptance_evidence(manifest: dict, spec_text: str,
+                              repo_root: pathlib.Path) -> tuple[list[str], list[str]]:
+    return _check_acceptance_evidence(manifest, scan(spec_text), repo_root)
 
-    required_sections = manifest.get("required_sections", [])
-    for section in required_sections:
-        if section not in headings:
-            errors.append(f"缺少必需章节: ## {section}")
 
-    for term in manifest.get("metadata_terms", []):
-        if term not in masked:
-            errors.append(f"元信息缺失: {term}")
+def _check_acceptance_evidence(manifest: dict, document: MarkdownDocument,
+                               repo_root: pathlib.Path) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    states = _STATUS_HEADER.findall(document.preamble_text)
+    status = _STATUS_VALUE.fullmatch(states[0]) if len(states) == 1 else None
+    spec_status = manifest["spec_status"]
+    if status is None:
+        errors.append("spec.md 头部必须声明唯一状态 Draft 或 Authoritative")
+    elif status[1].lower() != spec_status:
+        errors.append(f"正文状态 {status[1]} 与 manifest spec_status={spec_status} 不一致")
+    if spec_status == "authoritative":
+        if not any(anchor.get("required", True) for anchor in manifest["test_anchors"]):
+            errors.append("authoritative 规格必须声明至少一个必需测试锚点")
+        if not manifest["barriers"]:
+            errors.append("authoritative 规格必须声明至少一条验收屏障命令")
+    _check_test_anchors(manifest["test_anchors"], repo_root, spec_status, errors, warnings)
+    return errors, warnings
+
+
+def run_audit(manifest_path: str | pathlib.Path) -> tuple[list[str], list[str]]:
+    try:
+        manifest, raw_text, repo_root = load_audit_inputs(pathlib.Path(manifest_path).resolve())
+    except ValueError as exc:
+        return str(exc).splitlines(), []
+
+    document = scan(raw_text)
+    errors, warnings = _check_acceptance_evidence(manifest, document, repo_root)
+
+    errors.extend(_check_embedded_blocks(document))
+    masked = document.visible_text
+    errors.extend(_check_scope_format(document))
+    spans, headings = _section_spans(document)
+
+    if not document.has_design_view():
+        errors.append("缺少设计图景正文: §1 下的 ### 1.0 设计图景")
+
+    errors.extend(_check_required_sections(headings, manifest["required_sections"]))
+
+    errors.extend(_check_metadata(document.preamble_text, manifest["metadata_terms"]))
 
     for term in manifest.get("vague_terms", []):
         matches = _bounded_findall(masked, term)
@@ -638,19 +872,13 @@ def run_audit(manifest_path: str | pathlib.Path) -> tuple[list[str], list[str]]:
             errors.append(f"禁止 pattern 命中 {len(matches)} 次: {pattern!r}")
 
 
-    warnings.extend(_check_input_matrix(masked))
-    requirement_prefix = manifest.get("requirement_prefix", "REQ-")
-    requirement_matches = list(re.finditer(
-        _ID_BOUNDARY_L + re.escape(requirement_prefix) + r"(\d+)" + _ID_BOUNDARY_R, masked))
-    requirement_ids = [match.group(1) for match in requirement_matches]
-    duplicates = sorted({rid for rid in requirement_ids if requirement_ids.count(rid) > 1})
-    if len(requirement_ids) < manifest.get("min_requirements", 0):
-        errors.append(f"需求 ID 至少 {manifest['min_requirements']} 个，实际 {len(requirement_ids)} 个")
-    if duplicates:
-        errors.append(f"需求 ID 重复: {', '.join(requirement_prefix + rid for rid in duplicates)}")
+    warnings.extend(_check_input_matrix(document))
+    errors.extend(_check_requirements(
+        masked, spans, manifest["requirement_prefix"], manifest["min_requirements"]))
 
     latest = manifest["latest_decision"]
-    decision_ids = sorted(decision.get("decision_id", "") for decision in manifest["decisions"])
+    decision_ids = sorted(decision["decision_id"] for decision in manifest["decisions"])
+    errors.extend(_check_decision_log(masked, spans, decision_ids))
     if decision_ids == [f"D{i:02d}" for i in range(1, latest + 1)]:
         for decision in manifest["decisions"]:
             decision_id = decision.get("decision_id", "")
@@ -680,7 +908,7 @@ def run_audit(manifest_path: str | pathlib.Path) -> tuple[list[str], list[str]]:
     decision_tokens = list(re.finditer(_ID_BOUNDARY_L + r"D(\d{2})" + _ID_BOUNDARY_R, masked))
     for match in decision_tokens:
         number = int(match.group(1))
-        if number > latest:
+        if not 1 <= number <= latest:
             errors.append(f"引用了未定义决策 D{number:02d}（latest=D{latest:02d}）")
 
     for match in re.finditer(r"D(\d{2})[–-]D(\d{2})", masked):
@@ -697,8 +925,6 @@ def run_audit(manifest_path: str | pathlib.Path) -> tuple[list[str], list[str]]:
             label, contracts, repo_root, expect_zero, spec_status)
         errors.extend(contract_errors)
         warnings.extend(contract_warnings)
-    _check_test_anchors(manifest.get("test_anchors", []), repo_root,
-                        spec_status, errors, warnings)
     return errors, warnings
 
 

@@ -3,19 +3,19 @@ core-spec 模板使用说明：
 1. 复制本文件为 docs/specs/<spec-name>/spec.md。
 2. 按下面章节顺序填写；[方括号] 内容全部替换，删除本说明注释。
 3. 必需章节标题（## 1. 到 ## 10.）不得改名/合并，audit_spec.py 按标题检查。
-4. 正文写完前保持 **状态: Draft**；测试锚点真实存在且 barriers 全绿后改为 Authoritative。
-5. 规范性条款不得出现“可能/大概/尽量/友好/快速”等模糊词；每条需求必须有 REQ ID。
+4. 起始状态为 Draft。提交权威规格前，同步更新正文状态与清单 spec_status，再运行 §10 的全部适用检查。
+5. 规范性条款使用可核对的措辞。需求在 §4 定义 REQ ID，正文可多次引用同一 ID。
 6. 术语采用 spec 编程标准说法：权威规格、单一事实源、规格契约、验收屏障。
 -->
 
 # [系统/能力名] — 权威规格（Spec）
 
-**状态:** Draft（未接线） / Authoritative（唯一权威）
+**状态:** Draft
 **版本:** 0.1（决策基线：D01–Dxx）
 **受众:** [开发 / 测试 / 运维 / 评审；写清谁读哪部分]
 **范围:** [一句话界定本 spec 管什么]
-**治理:** 行为变更先更新 §1.0 设计图景，再在 §9 归因决策 ID 并同步 `tools/audit_manifest.json`；运行 `python tools/test_audit_spec.py`、`python tools/audit_spec.py`、`python tools/barriers.py` 并记录实际结果后进入 plan/代码；被取代条款原地合并或删除，不留补丁标记；spec 与代码同批提交。
-**变更历史:** 见 `history/`、`issues/` 与 §9 决策日志。
+**治理:** 行为变更先更新 §1.0 设计图景，再在 §9 归因决策 ID 并同步 `tools/audit_manifest.json`。进入计划或实施前，运行 §10 的适用检查并记录结果。被取代条款原地合并或删除。spec 与代码同批提交。
+**变更历史:** 见 §9 决策日志与 Git。
 
 ---
 
@@ -23,21 +23,19 @@ core-spec 模板使用说明：
 
 ### 1.0 设计图景
 
+[先说明现状卡在哪里、影响哪些调用方或流程，以及可核对的证据和已知数字。设计图从这个入口展开。]
+
 [用 |-- / +-- 等纯 ASCII 字符绘制树。动作节点写谁对哪个对象做什么；可达分支写成功/失败的观察和后继；终点写结果及终止条件，不编造分支。只画会走到的路径。后面的 REQ、状态机、决策日志都是这张图的投影，不另写一套后继。]
 
-### 1.1 为什么写
+### 1.1 目标
 
-- 现状问题：[用证据和数字描述，不写形容词]
-- 影响：[哪些调用方/路径受影响，具体后果]
+- [一行只写一个可验证的目标，不编序号；在 §8 写明如何验收]
+- [另一项目标]
 
-### 1.2 目标
+### 1.2 非目标（Out of Scope）
 
-- GOAL-1 [可验证目标，验收标准在 §8 引用]
-- GOAL-2 [可验证目标]
-
-### 1.3 非目标（Out of Scope）
-
-- 本次不做 [明确列出，防止范围蔓延]
+- [一行只写一个非目标，不续行、不嵌套]
+- [另一项不在本规格范围内的行为]
 
 ## 2. 术语表
 
@@ -101,7 +99,7 @@ core-spec 模板使用说明：
 
 ## 8. 验收标准
 
-- AC-001 [可测量标准，映射 REQ/GOAL；引用测试锚点或验证命令]
+- AC-001 [对应 REQ-001 的可测量标准及测试或验证命令]
 
 ## 9. 决策日志
 
@@ -111,12 +109,12 @@ core-spec 模板使用说明：
 
 ## 10. 验证
 
-- 结构审计：`python tools/test_audit_spec.py && python tools/audit_spec.py`
-- 验收屏障：`python tools/barriers.py`
-- 内嵌可执行语义（有 SEMANTICS 标记时）：`python .claude/skills/core-spec/tools/spec_barrier.py docs/specs/<spec-name>`
-- 评审门（人工或 AI 辅助）：`--emit` 生成材料 → 评审 → `--record` 写入留档；门为 `python .claude/skills/core-spec/tools/spec_review.py docs/specs/<spec-name> --check`
-- 测试锚点清单：[与 manifest 一致，逐条可 grep]
-- 兼容/迁移屏障表：[条件 / 满足标准 / 验收证据]
+- 从本规格目录运行 `python tools/test_audit_spec.py`、`python tools/audit_spec.py`、`python tools/barriers.py`。
+- 有 SEMANTICS 模型时，从仓库根运行 `python .claude/skills/core-spec/tools/spec_barrier.py docs/specs/<spec-name>`。
+- 有 ORACLE 模型时，从仓库根运行 `python .claude/skills/core-spec/tools/spec_barrier.py docs/specs/<spec-name> --oracle`。
+- 有两代模型时分别运行两条共享命令，按代记录结果。无模型时将共享语义门和评审门标为不适用。
+- 评审用 `python .claude/skills/core-spec/tools/spec_review.py docs/specs/<spec-name>` 加 `--emit`、`--record findings.md` 或 `--check`。ORACLE 每一步都加 `--oracle`。findings 首行填写材料中的 `hash: <16 位哈希>`，随后填写评审结论。
+- [列出与清单一致的测试锚点及验收证据。适用 ORACLE 严格验收时附真实迹线的来源。]
 
 ---
 

@@ -5,7 +5,6 @@
 -- 匹配业务见证、按 §4.4 给出三态退出码。实现侧只写观察，本驱动不参与运行时决策。
 --
 -- 用法：
---   SpecOracle snapshot
 --   SpecOracle render
 --   SpecOracle graph
 --   SpecOracle tracecheck <machine>      -- 语料从 stdin 读入
@@ -17,11 +16,11 @@ module Main (main) where
 
 import Driver.Oracle.Graph (graphReport)
 import Driver.Oracle.Render (labelProblems, renderDiagram)
-import Driver.Oracle.Snapshot (snapshotLines)
-import Driver.Oracle.Trace (traceCheck)
+import Driver.Oracle.Trace (errMapProblems, traceCheck)
 import System.Environment (getArgs)
 import System.Exit (ExitCode (ExitFailure), exitSuccess, exitWith)
-import System.IO (hPutStrLn, hSetEncoding, stderr, stdout, utf8)
+import System.IO (hGetContents', hPutStrLn, hSetEncoding, stderr, stdin, stdout, utf8)
+import System.IO.Error (tryIOError)
 
 main :: IO ()
 main = do
@@ -29,26 +28,39 @@ main = do
   hSetEncoding stderr utf8
   args <- getArgs
   case args of
-    ["snapshot"] -> mapM_ putStrLn snapshotLines
-    ["render"] -> do
+    ["render"] -> withValidErrMap $ do
       let problems = labelProblems
       if null problems
         then mapM_ putStrLn renderDiagram >> exitSuccess
         else do
           mapM_ putStrLn problems
           exitWith (ExitFailure 2)  -- 标签门失败属 FAIL（§4.4 码 2）
-    ["graph"] -> do
+    ["graph"] -> withValidErrMap $ do
       let (ls, code) = graphReport
       mapM_ putStrLn ls
       exitWithCode code
-    ["tracecheck", machine] -> do
-      input <- getContents
-      let (ls, code) = traceCheck machine input
-      mapM_ putStrLn ls
-      exitWithCode code
+    ["tracecheck", machine] -> withValidErrMap $ do
+      input <- tryIOError (hSetEncoding stdin utf8 >> hGetContents' stdin)
+      case input of
+        Left err -> do
+          putStrLn ("FAIL trace-encoding #0 无法将迹线输入读作 UTF-8：" ++ show err)
+          putStrLn "STRICT no"
+          exitWithCode 2
+        Right corpus -> do
+          let (ls, code) = traceCheck machine corpus
+          mapM_ putStrLn ls
+          exitWithCode code
     _ -> do
-      hPutStrLn stderr "用法: SpecOracle <snapshot|render|graph|tracecheck <machine>>"
+      hPutStrLn stderr "用法: SpecOracle <render|graph|tracecheck <machine>>"
       exitWith (ExitFailure 1)  -- 用法错误（§4.4 码 1）
+
+withValidErrMap :: IO () -> IO ()
+withValidErrMap action = case errMapProblems of
+  [] -> action
+  problems -> do
+    mapM_ putStrLn problems
+    putStrLn "STRICT no"
+    exitWithCode 2
 
 -- | 驱动退出码映射：0 全 PASS；其余按 §4.4（2 FAIL / 3 UNVERIFIED·WARN）。
 exitWithCode :: Int -> IO a

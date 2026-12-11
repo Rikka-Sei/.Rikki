@@ -9,34 +9,38 @@ spec 为 authoritative 状态时，本命令必须全绿；draft 状态允许为
 from __future__ import annotations
 
 import argparse
-import json
 import pathlib
 import subprocess
 import sys
 
-DEFAULT_MANIFEST = "audit_manifest.json"
+from audit_spec import DEFAULT_MANIFEST, check_acceptance_evidence, load_audit_inputs
 
 
 def run_barriers(manifest_path: str | pathlib.Path) -> int:
     manifest_path = pathlib.Path(manifest_path).resolve()
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        print(f"[FAIL] 无法读取 manifest: {exc}", file=sys.stderr)
+        manifest, spec_text, repo_root = load_audit_inputs(manifest_path)
+    except ValueError as exc:
+        for error in str(exc).splitlines():
+            print(f"[FAIL] {error}", file=sys.stderr)
         return 1
-    barriers = manifest.get("barriers", [])
+    errors, _ = check_acceptance_evidence(manifest, spec_text, repo_root)
+    if errors:
+        for error in errors:
+            print(f"[FAIL] {error}", file=sys.stderr)
+        return 1
+    barriers = manifest["barriers"]
     if not barriers:
-        print("[SKIP] manifest 未声明任何屏障")
+        print("[SKIP] draft 规格未声明验收屏障")
         return 0
-    repo_root = (manifest_path.parent / manifest.get("repo_root", "../..")).resolve()
     for barrier in barriers:
-        name = barrier.get("name", "未命名屏障")
-        command = barrier.get("command")
-        if not isinstance(command, list) or not command:
-            print(f"[FAIL] 屏障 '{name}' command 非法", file=sys.stderr)
-            return 1
+        name = barrier["name"]
         print(f"[BARRIER] {name}", flush=True)
-        completed = subprocess.run(command, cwd=repo_root, check=False)
+        try:
+            completed = subprocess.run(barrier["command"], cwd=repo_root, check=False)
+        except (OSError, ValueError) as exc:
+            print(f"[FAIL] 屏障 '{name}' 无法启动: {exc}", file=sys.stderr)
+            return 1
         if completed.returncode != 0:
             print(f"[FAIL] 屏障 '{name}' 退出码 {completed.returncode}", file=sys.stderr)
             return completed.returncode or 1

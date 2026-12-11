@@ -19,9 +19,9 @@
 规则：
 
 1. 新代按机器逐一 opt-in，不为迁移而改动未迁移的机器。
-2. 两代可在同一 spec 共存期并行跑门；旧代门的结论只能标 `legacy/unverified`，不计入 strict pass。
-3. 某机器新代落地并全门绿后，原地删除该机器旧代块与旧代专属条文（不留“已被 Dxx 取代”补丁标记）。
-4. 旧代通过**不**证明新代能力；新代通过也不追认旧代结论。
+2. 混合规格分别运行默认共享语义门和 `--oracle` 门，分别保留两代评审记录与验证结果。命令见 [验证流程](../SKILL.md#验证流程)。
+3. 某机器新代落地并全门绿后，迁移仍引用旧代的规格，再删除该机器的旧代块、标签、生成图及专属条文。按[产物失效与清理](../SKILL.md#产物失效与清理)处理对应评审、迹线和验收记录。共享旧迹线在剩余机器仍使用时保留。
+4. 旧代门遇到仅有旧迹线或迹线缺失时默认退出 `3`，报告为 `legacy/unverified`。有合法旧迹线时可用 `--allow-legacy` 获得兼容退出码 `0`，结论仍为 legacy。
 
 ---
 
@@ -107,7 +107,7 @@ marks        :: Model -> [Detail]
 - **无 `edges`、无 `transition`。** 有界图枚举只靠 `samples` × `step`，不依赖模型自报边表。
 - **观察值只能由 `Observation` 进模型**。模型可把实测值写进自身字段（构型承载事实），但不得凭空生成时间/次数/错误身份；`step` 对观察值的判定（等待是否等于期望、错误身份是否匹配、代际是否当前、身份是否在集内）返回 `Left` 即拒。
 - `Model`/`Observation` 必须 `deriving (Eq, Ord, Show, Read)`；`Show` 输出**不得含 `|` 与 CR/LF**。空格、逗号、括号、引号允许（记录字段只按 `|` 切分，不在字段内部按逗号切分）。
-- **派生类清单（缺任一则域模型与驱动无法同编译）**：`Model`/`Seed`/`Observation`/`Payload`/`Ev`/`Err`/`Effect`/`Phase`/`Detail`/`PropName`/`Rejection`/`FairnessTag`/`Bound` 都要 `Eq, Ord, Show, Read`；`Completion`/`FairnessTag` 另加 `Enum, Bounded`；`Ev` 必须全零参并加 `Enum, Bounded`（标签完整性与穷尽枚举），`Phase` 若全零参同样加。`ProgressDecl` 含函数，**无派生要求**（其构造子不参与 `Read`）。驱动用 `Model` 的 `Ord` 建 `Set`/`Map`，用 `Observation`/`Err`/`Ev`/`Effect` 的 `Eq` 判定。
+- `Model`/`Seed`/`Observation`/`Payload`/`Ev`/`Err`/`Effect`/`Phase`/`Detail`/`PropName`/`Rejection`/`FairnessTag`/`Bound` 都派生 `Eq, Ord, Show, Read`。`Completion`/`FairnessTag` 另加 `Enum, Bounded`。`Ev` 和 `Err` 必须全零参并派生 `Enum, Bounded`，以枚举事件和错误类别。全零参的 `Phase` 同样派生 `Enum, Bounded`。`ProgressDecl` 的构造子含函数，无派生要求。`Model` 的 `Ord` 用于构型索引，`Observation`/`Err`/`Ev`/`Effect` 的 `Eq` 用于判定。
 - 嵌入代码**零字符串字面量**；`ObsId` 的值来自迹线的 `read`，不在代码里出现。
 - **`samples` 的身份 token 只能由非字符串字面量派生**（如 `show (n :: Int)`；不得写领域身份字面量）。真实身份只从迹线 `read`。
 - **需要身份证据的事件不得留空 `obsRefs`**：当具体契约要求关联对象身份时，样本必须带派生 token；`obsRefs` 为空或缺失即 `Left ObservedMismatch`，**不做宽判**（宽判会让身份断言永不执行）。
@@ -148,7 +148,7 @@ data ProgressDecl
 
 - 新代标签围栏用 ```` ```ORACLE-LABEL:<machine> ````，与旧代 ```` ```LABEL:<machine> ```` 分离。旧代门只读旧围栏并校验标签不得引用不存在的 event；新代事件写进旧围栏会让旧门变红，故两代不得共用。
 - 键：`state`（`Phase`）、`event`（`Ev`）、`detail`（`Detail`）、`note`（可选）。
-- 完整性门：render 出现过的 `Phase`/`Ev`/`Detail` 都必须有标签；引用不存在的名字即报错。
+- 完整性门检查前缀内构型的 `Phase` 和 `Detail`，以及样本集中的 `Ev`。视图中的边与图门统计的前缀内边一致。超出前缀的状态和边从视图省略。
 - Labels 由屏障从 `ORACLE-LABEL:<machine>` 提取，生成驱动使用的数据模块；与旧代标签模块互不覆盖。
 - 工具实现细节由工具源码及其维护文档定义；本契约说明模型文本与围栏规则。
 
@@ -162,16 +162,16 @@ data ProgressDecl
 
 驱动从 `initialModel (Seed …)` 起 BFS，后继由 `samples × step` 生成，给**最短反例**：
 
-- **可达完成**：可达集内存在 `completion == Terminal` 或 `Checkpoint` 的构型；一个都没有即反例（最短路径）。
+- **可达完成**。初始构型可以直接为 `Terminal`。其余完成证据要求经至少一步前缀内合法迁移到达 `Terminal` 或 `Checkpoint`。合法自环也算一步。初始 `Checkpoint` 单独出现时，图门报告 `FAIL completion-unreachable`。
 - **死路**：可达 `Unfinished` 构型若对所有 `sample` 都 `Left`，是死路反例；`Terminal` 构型若仍有 `Right`，同样反例。
 - **进展义务**：对每条 `Obligation`，仅在其适用谓词为真的迁移上要求测度严格下降；不适用迁移不受约束。违反即最短反例（含路径）。
 - **不变式**：对每个可达构型求 `invariants`；任一 `False` 即最短反例。
-- **业务见证（由迹线判定，不由图判定）**：`requiredWitnesses` 的每条 `(性质, 事件路径)` 必须由真实迹线至少走通一次。**`graph` 看不到语料，因此不判见证**：**无条件输出固定格式 `WITNESS DEFERRED <n>`（`n = length requiredWitnesses`，可为 0）**，`n > 0` 时置 `strict=no`（不因 `n = 0` 而省略该行，也不自报 `UNVERIFIED`）；**初始构型是 `Checkpoint` 不构成完成证据**，仅凭“起点即完成”直接 PASS 是禁止的。
+- **业务见证由迹线判定**。`requiredWitnesses` 中的每条 `(性质, 事件路径)` 必须由真实迹线走通。`graph` 总是输出 `WITNESS DEFERRED <n>`，其中 `n = length requiredWitnesses`。有见证待判时，图门报告 `STRICT no`。
   **同一 `PropName` 可带多条不同路径**：每条都要被真实迹线各自走通一次；不得为省条目把两族事件合并成需要跨族连续的长序列（真实迹线不保证该连续）。
   **匹配口径（定死）**：在**同一 `(machine, object, gen)` 段内**按记录顺序找**连续**事件序列，至少命中一次；跨段拼接不算，子序列跳跃不算（需要跳过的事件必须显式写进路径）。**空路径 `[]` 不是恒真**：声明空路径即 `FAIL bad-witness`（退 2）。
 - **见证未触达**：`tracecheck` 报 `UNVERIFIED <prop> required-path-unreached`（第三态，不是 `FAIL` 也不是 `PASS`），`strict=no`；语料补齐路径后才能转 PASS。
 - **见证名与路径语义必须相符**：`(PropName, [Ev])` 的性质名要描述该事件路径的真实效果。名字与路径名实不符并不由机器判定，属评审门（G9）人工阻断项；路径语义漂移时改名字或改路径，不得靠改名迁就。
-- **覆盖**：报告 `可达构型数 / 合法迁移数 / 覆盖的 (构型×样本) 格数`；写实际数值，不写“全覆盖”断言。
+- **覆盖**。报告纳入前缀的构型数、前缀内合法迁移数和实际求值的构型×样本格数。深度或构型数量上限排除的边会标记截断。边界构型仍检查全部样本，以发现死路、终态仍可触发的迁移和进展义务违例。
 
 ### 3.2 `bounded = False`（状态空间无界）
 
@@ -180,9 +180,9 @@ data ProgressDecl
 - **禁止伪称无限状态证明**：报告写“前缀有界检查，非无限状态证明”，列出假设的公平性名。
 - 真实值校验由迹线重放承担，不由前缀枚举宣称。
 
-### 3.3 target-ahead（spec 领先实现）
+### 3.3 spec 领先实现
 
-实现未落地而 spec 已拍板时，判定报 `WARN`，不是 `FAIL`。任何 `WARN` 使本次结论为 `strict=no`；覆盖数值单列 target-ahead 格，不并入“已通过”。
+实现未落地时保持规格为 `Draft`，记录待补证据。迹线中的实际观察、后继或效果与模型不符时判 `FAIL`。缺少语料或声明的见证未触达时，按 §4.4 报 `UNVERIFIED`。
 
 ---
 
@@ -197,18 +197,19 @@ ORACLE <machine>|<object>|<gen>|<round>|<seq>|<observation>|<from>|<to>|<effects
 ORACLE-END <machine>|<object>|<gen>|<outcome>
 ```
 
-- 信封字段 `<machine>`/`<object>`/`<gen>`/`<round>`/`<seq>`/`<outcome>` 是简单 token（不含 `|`）。
+- 信封字段用 `|` 分隔。`machine` 和 `object` 都须非空，`object` 可含空格。`gen`、`round`、`seq` 必须落在 `1` 到驱动的 `maxBound :: Int` 之间。
+- 迹线文件和驱动 stdin 使用 UTF-8。读取或解码失败按迹线门失败处理。
 - `<observation>` = `show Observation`；`<from>`/`<to>` = `show Model`；`<effects>` = `show [Effect]`（Haskell 列表，如 `[EffectA,EffectB]`，空表写 `[]`）。
 - 三类值均允许空格/逗号/括号/引号；**只禁 `|` 与 CR/LF**。记录按 `|` 切分，字段内部不再按逗号切分。
 - `<gen>`/`<round>` 必须等于 `obsGen`/`obsRound`（冗余校验，不等即 `envelope-mismatch`）。
 - `<seq>` 同一 `(machine, object, gen, round)` 内从 1 起、每次 +1；重复/跳号即拒。
 
-`outcome` ∈ `terminal` / `checkpoint` / `incomplete`，必须等于末条 `to` 的 `completion`。
+合法 END 的 `outcome` 为 `terminal` 或 `checkpoint`，须与末条 `to` 的 `completion` 一致。
 
 ### 4.2 BEGIN/END 语义
 
-- 一个 `(machine, object, gen)` 段由一对 BEGIN/END 包裹；END 后同 `object` 的记录必须开新段且 `gen` 递增；`gen` 回退即 `foreign-generation`。
-- **BEGIN/END 验证真实执行完成**：END 的 `outcome` 为 `incomplete` 即拒。
+- 一次只打开一个 `(machine, object, gen)` 段。一个合法 END 可结束整份语料，后续记录须由新的 BEGIN 开段。同一 `object` 的新段 `gen` 必须递增。重复报 `duplicate`，回退报 `foreign-generation`。
+- BEGIN 使用信封中的真实 `object` 和 `gen` 计算 `initialModel`，随即检查初态上的 `invariants`。初态违规报 `FAIL invariant <prop> #<BEGIN 行号>`。段内首条记录的 `from` 须等于该初态，后续记录的 `from` 须等于前一条的 `to`。
 - 非终止机器必须把**合法等待态**（可被外部暂停/继续的稳定态）声明为 `Checkpoint`；**瞬时在途态**保持 `Unfinished`，段止于 `Unfinished` 即拒。
 - 非终止机器没有 `Terminal` 构型，完成由 `Checkpoint` 承担；`states`/`terminalStates`/`events` **不是导出项**，驱动从 `samples`（事件集）与可达构型（按 `completion`）自行计算。
 
@@ -231,18 +232,18 @@ ORACLE-END sample|object-1|1|checkpoint
 | `0` | 全 PASS，且无 `FAIL`、无 `WARN`、无 `UNVERIFIED` | 是 |
 | `1` | 用法错误（缺机器名/参数非法） | 否 |
 | `2` | 存在 `FAIL`（拒绝矩阵/迹线不一致/图反例） | 否 |
-| `3` | 无 `FAIL`，但存在 `UNVERIFIED` 或 `WARN`（含 `WITNESS DEFERRED`） | **否** |
+| `3` | 无 `FAIL`，但存在 `UNVERIFIED`、`WARN` 或图门延后的正数见证 | **否** |
 
 - **`UNVERIFIED` 不等于绿**：它是“证据未触达/待补”，退出码 `3`，不得计入 strict pass，也不得当作成功（这正是要避免的伪证明）。
-- 屏障对 `--oracle`：只有退出码 `0` 记 strict pass；`3` 报告为“非绿·待补语料”；`2`/`1` 直接红。
-- **空语料不得跳过即绿**：`requiredWitnesses` 非空而该机器 `traces/` 无任何 `.oracle` 时，屏障层报 `UNVERIFIED` 并置 `strict=no`（退 3），不得将缺少证据视为通过。屏障判定“非空”的唯一强制来源：`graph` 输出的 `WITNESS DEFERRED <n>`（`n = length requiredWitnesses`，无条件输出、`n` 可为 0）；`snapshot` 的 `WITNESS <prop>|<Ev,…>` 行只是附加报告（供人/测试阅读，不参与屏障判定，也不得在屏障里作为回退来源）。不得对该值做文本匹配或正则猜测；读不出该行时 fail-closed：视作 `n > 0`（不得当 0 误判通过）。此时不调用 `tracecheck`（无语料）。
+- `--oracle` 屏障退出 `0` 表示机械门通过。退出 `3` 时报告视图、迹线、图或评审中的未验证项。退出 `2` 表示用法错误。驱动或评审进程失败、留档格式无效及当前留档中的未闭环 `BLOCKING:` 均使屏障退出 `1`，即使已有部分告警。缺少留档或哈希过期时，评审门返回 `3`。
+- **空语料不得跳过即绿**：`requiredWitnesses` 非空而该机器 `traces/` 无任何 `.oracle` 时，屏障层报 `UNVERIFIED` 并置 `strict=no`（退 3）。声明条数只取 `graph` 输出的 `WITNESS DEFERRED <n>`（`n = length requiredWitnesses`，无条件输出，`n` 可为 0）；读不出按 `n > 0` 处理，不把缺少证据视为通过。无语料时不调用 `tracecheck`。
 - 只有 `requiredWitnesses` 为空（`n = 0`，或无 `ORACLE` 块的旧代机器）且无语料时才允许跳过（屏障不红），但**该机器不计 strict pass**：屏障整体此时退 `3`（非绿·待补语料），只有全部机器都 strict pass 时才退 `0`。零证据不得算绿。
 - **`n = 0` 且有语料时照常 strict 判定**：正常运行 `tracecheck`（见证列表为空，不产生 `UNVERIFIED`），只要其全部语料 PASS 且 `graph` 无失败行，该机器可 strict pass。与“有语料”的充要条件不冲突。
 - **空文件 ≠ 无文件**：`.oracle` 文件存在但零记录时，交 `tracecheck` 按 §5 `empty` 判 `FAIL`（退 2）。“无语料”是屏障层判定（不调驱动），“空文件”是驱动层拒绝；两者不得混为一谈。
-- **屏障组合判定（`--oracle` 记 strict pass 的充要条件）**：该机器 `graph` **无任何行首 `FAIL` 行**（退出码 ∈ {0,3}）**且**该机器全部语料 `tracecheck` 退 `0`（见证全命中、无 `WARN`、无 `UNVERIFIED`）**且**该机器有语料（或 `requiredWitnesses` 为空时允许跳过、但该机器不计 strict pass）。
-- **`WITNESS DEFERRED` 与 `graph` 自身的 `strict=no` 对屏障是中性**：它们只标记“图不判见证”与“图级未判”，**不得**被屏障直接判成非绿；见证是否绿由 `tracecheck` 决定（否则任何声明了 `requiredWitnesses` 的机器都将永远无法 strict pass）。`COVERAGE`/partial coverage 报告同样中性。
+- **屏障组合判定**：各机器的编译与视图检查通过，图门无失败或未验证项，机器有语料且 `tracecheck` 退出 `0`，对应评审留档通过检查。真实运行的语料来源另按 §8 核实。
+- 图门退出 `3` 且有唯一一条正数的 `WITNESS DEFERRED <n>`、一条 `STRICT no` 和无失败或告警时，由 `tracecheck` 判定见证。其他退出 `3` 的图门结果保持未验证。`COVERAGE` 报告记录样本覆盖情况。
 - **屏障退出码映射**：`spec_barrier.py --oracle` 用 `0`=全部机器 strict pass；`1`=存在 `FAIL`（含驱动退 `2`、结构失败）；`2`=用法错误；`3`=无 `FAIL` 但有 `UNVERIFIED`/`WARN`（非绿）。驱动退出码映射：`0`→继续判；`2`→屏障 `FAIL`；`3`→屏障 `UNVERIFIED`（非绿）；`1`→屏障用法错误。
-- **失败行统一格式**：`graph`/`tracecheck` 的失败行一律以 `FAIL` 开头，后接小写 kind（集合开放：`deadend`/`invariant`/`obligation`/`terminal-enabled`/`bound-invalid`/`samples-missing`/`bad-witness`/§5 矩阵各 case 等），形如 `FAIL invariant PropertyA #7`。**迹线失败行的 `#<n>` 统一是语料行号（1-based，整文件）**，可另附 `seq=<seq>`；**`#0` 表示“无行可指”**（如 `FAIL empty` 整文件无记录、`FAIL bad-witness` 声明错误），不得用 `#0` 冒充真实行号；**图失败行不用 `#<n>`**，用 `depth=`/`path=[…]`/`model=…` 定位（图没有语料行）。屏障判非绿的依据是**行首 `FAIL` + 驱动退出码**；大写 token 形式的旧名（`OBLIGFAIL`/`INV`/`DEADEND`）**不是**判据，各处（含计划与报告）不得再引用两套名字。`WITNESS DEFERRED <n>`、`STRICT no`、`COVERAGE`/partial 报告**中性**。
+- **失败行统一格式**。`graph` 和 `tracecheck` 使用行首 `FAIL` 和小写类别。语料失败用 `#<n>` 标识实际文件行号，从 1 开始，可另附 `seq=<seq>`。整文件或声明错误用 `#0`。图反例用 `depth=`、`path=[…]` 或 `model=…` 定位。屏障使用行首 `FAIL` 和驱动退出码判定失败。
 - **退出码 1/3 的用法**：`1` 只用于用法错误；`3` 只用于 `UNVERIFIED`/`WARN`（含零证据跳过机器）。
 
 ---
@@ -251,23 +252,25 @@ ORACLE-END sample|object-1|1|checkpoint
 
 | case | 触发 | 新代要求 |
 |---|---|---|
-| `empty` | 输入无任何记录 | 拒 |
+| `empty` | 输入为空，或段内无记录 | 拒 |
 | `garbage` | 行不匹配 §4.1 语法 | 拒 |
-| `bad-observation` | `observation`/`from`/`to`/`effects` 不可 `Read`，或值内含 `|`/CR/LF，或必填字段缺失 | 拒 |
+| `bad-observation` | 信封整数超出 `Int` 范围，或 `observation`/`from`/`to`/`effects` 不可 `Read`，或值内含 `|`/CR/LF，或必填字段缺失 | 拒 |
+| `trace-encoding` | 迹线无法读作 UTF-8 | 拒（驱动退 2） |
 | `not-enabled` | `step m o == Left NotEnabled`（不可达占位） | 拒 |
 | `obs-mismatch` | `step` 因观察值不符返回 `Left ObservedMismatch` | 拒（含期望 vs 观测） |
 | `after-terminal` | `completion m == Terminal` 后仍有记录 | 拒 |
-| `missing` | 记录在 BEGIN 前 / BEGIN 无 END / END 无 BEGIN | 拒 |
+| `missing` | 记录或 END 前没有打开的段，或前一段尚未结束就收到新 BEGIN，或已有记录的段缺 END | 拒 |
 | `duplicate` | `seq` 重复或跳号；同 `(object, gen)` 段重开 | 拒 |
-| `foreign-generation` | `gen` 回退；段内 `round` 回退；END 无后继新段 | 拒 |
+| `foreign-generation` | `gen` 回退或段内 `round` 回退 | 拒 |
 | `envelope-mismatch` | 信封 `gen`/`round` ≠ `obsGen`/`obsRound` | 拒 |
 | `machine-mismatch` | 记录 `machine` ≠ 语料机器 | 拒 |
 | `from-mismatch` | `from` ≠ 上一条 `to` | 拒（含期望/实际） |
 | `step-mismatch` | `to`/`effects` ≠ `step` 结果 | 拒（含期望 vs 实际） |
 | `unknown-effect` | `effects` 含非 `Effect` 构造子 | 拒 |
 | `unmapped-error` | `obsRawErr` 原始身份不在 `ORACLE-ERRMAP` | 拒 |
+| `invalid-errmap` | `ORACLE-ERRMAP` 含未知目标，或有 `Err` 构造子缺少 raw 映射 | 拒（声明错误，驱动退 2） |
 | `bad-witness` | `requiredWitnesses` 含空路径 `[]`（不存在的事件名在类型化声明下不可表达，由编译期拒绝） | 拒（声明错误，退 2） |
-| `invariant` | 某条记录的 `to` 使 `invariants` 为 `False`（含末条 `to`） | 拒（`FAIL invariant <prop> #<n>`，退 2） |
+| `invariant` | BEGIN 初始化的构型或任一记录的 `to` 使 `invariants` 为 `False` | 拒（`FAIL invariant <prop> #<n>`，退 2） |
 
 
 ---
@@ -276,14 +279,15 @@ ORACLE-END sample|object-1|1|checkpoint
 
 - spec 用工具侧围栏 ```` ```ORACLE-ERRMAP:<machine> ```` 发布映射，逐行 `raw <原始身份字面量> = <Err 构造子>`。围栏是工具侧文本，不进入嵌入代码（保持零字符串字面量）。
 - **观察点写原始身份，不归一化**：观察点在 `obsRawErr` 逐字写原始错误身份；迹线文本里 `obsErr` 必须为 `Nothing`（写 `Just _` 即 `bad-observation`，防伪造映射）。驱动按 `ORACLE-ERRMAP` 把 raw 映射为 `Err` 并注入 `obsErr` 后调用 `step`；表内没有的 raw 即 `unmapped-error`。
-- 完整性：每个 `Err` 构造子至少一条 raw 映射。
+- 执行 `render`、`graph` 或 `tracecheck` 前，驱动枚举 `Err`，校验每个映射目标及完整覆盖。每个 `Err` 构造子至少需要一条 raw 映射。
+- 存量 ORACLE 模型升级时，给零参 `Err` 补上 `Enum, Bounded` 并补齐映射。有参数的旧 `Err` 把判定用错误类别改成零参构造子，领域细节由观察载荷承载。
 - **占位禁止进语料**：表未补齐前不得落活采集语料。映射字面量由实现侧在观察点接线时提供（真实变体名与底层 IO 身份原文），spec 侧只登记。
 
 ---
 
 ## 7. 多机器路由
 
-1. 每个 `ORACLE:<machine>` 是独立机器，单独编译、单独快照、单独评审。
+1. 每个 `ORACLE:<machine>` 是独立机器，单独编译、验证和评审。机器名使用单个跨平台文件名组件，禁止路径分隔符、系统保留字符和设备名。比较同代机器名时考虑大小写和 Unicode 规范化。
 2. 语料按机器分文件：`docs/specs/<name>/traces/<machine>.oracle`。
 3. **一个机器只路由所属语料**：屏障按文件名取期望机器名，喂给对应机器的驱动实例；记录 `machine` 不一致即拒。
 4. 跨机器不得混装同一文件；事件、效果、错误构造子不得跨机器解析。
@@ -292,39 +296,39 @@ ORACLE-END sample|object-1|1|checkpoint
 
 ## 8. 实现闭环（generate → replay → 反例负控）
 
+采用 ORACLE 的严格验收须提供真实运行的迹线并记录其来源。屏障检查语料与模型的一致性，审计记录须给出语料对应的实现提交或工作树差异、实际运行命令和结果。G8 仍由独立 reviewer 核对实现和实际测试，可使用这些记录作为证据。
+
 1. **generate**：实现真实执行时，观察点在迁移与效果触发处写 `.oracle` 语料（原始 `Observation`）。
-2. **replay**：屏障把语料喂给对应机器驱动；`FAIL` 即 spec↔实现漂移；`WARN` 标记 target-ahead。
+2. **replay**：屏障把语料喂给对应机器驱动。语料格式、观察值或迁移与契约不符时报告 `FAIL`。声明的见证未触达时报告 `UNVERIFIED`。
 3. **反例负控**：负例测试对 §5 每一类注入一个反例，必须全部被拒；任一未被拒即门红。
 4. 每一次实跑只采集原始身份与事实；不得照模型伪造后继或效果。
 5. 手工构造的语料只作工具测试夹具，不作为真实运行证据。
+6. 实现的采集协议或所验证行为变化时，核对语料仍能代表当前运行。机器更名时，为现行机器重新采集，语料文件名和记录中的机器名要一致。模型、错误映射或见证变化时，重新重放并核对覆盖。来源、适用性及覆盖均成立的语料可继续支持当前严格验收。失败语料先调查并留证，再按[产物失效与清理](../SKILL.md#产物失效与清理)处理。
 
 ---
 
 ## 9. 门与工具布局
 
 ```text
-.claude/skills/core-spec/tools/driver/SpecOracle.hs            # 固定驱动入口：snapshot / render / tracecheck / graph
+.claude/skills/core-spec/tools/driver/SpecOracle.hs            # 固定驱动入口：render / tracecheck / graph
 .claude/skills/core-spec/tools/driver/Driver/Oracle/Trace.hs   # 迹线解析 + 拒绝矩阵
 .claude/skills/core-spec/tools/driver/Driver/Oracle/Graph.hs   # 前缀 BFS / 最短反例 / 覆盖
-.claude/skills/core-spec/tools/driver/Driver/Oracle/Snapshot.hs# 快照 + 不变式
 .claude/skills/core-spec/tools/driver/Driver/Oracle/Render.hs  # 视图渲染（非证据）
 .claude/skills/core-spec/tools/driver/Driver/Oracle/Labels.hs  # ORACLE-LABEL 数据模块生成目标
 .claude/skills/core-spec/tools/test_spec_oracle.py             # 负控（§5 全矩阵）
 .claude/skills/core-spec/tools/test_corespec_oracle_extract.py # 围栏提取自测（不误吞旧代块）
-.claude/skills/core-spec/tools/spec_barrier.py                 # 增加 --oracle 模式；旧路径不变
-docs/specs/<domain>/snapshots/<machine>.oracle.snap.gz        # 快照存储（检查门只认此形态）
+.claude/skills/core-spec/tools/spec_barrier.py                 # --oracle 选择 ORACLE；--update-rendered 只更新生成图
 ```
 
 | 门 | 判据 |
 |---|---|
-| 编译门 | `ghc -Wall` 编译 `Oracle` + `SpecOracle` 成功。警告如实报告，**不得主张零 warning**；驱动输出面：`graph` **必须无条件输出** `WITNESS DEFERRED <n>`（`n` 可为 0；屏障判“无语料”的**唯一强制来源**，读不出即 fail-closed 视作 `n>0`）；`snapshot` 的 `WITNESS <prop>|<Ev,…>` 行为附加报告（供人/测试，不参与屏障判定） |
-| 快照存储门 | 工件 `snapshots/<machine>.oracle.snap.gz`：确定性无损 gzip（`MTIME=0`、无 `FNAME`/注释、level 9）——同一全文同一字节。读侧有界流式解压（防 gzip 炸弹；不拼接多成员）+ 严格 UTF-8，解压后按 `norm_eol` 语义与被求值输出做**完整全文**比较（不存 hash、不抽样、不做前缀/长度近似）。损坏 / 截断 / CRC 不符 / 非法 gzip / 尾随非 gzip 数据 / 非 UTF-8 / 解压超 512 MiB / 落盘超 64 MiB **一律硬失败退 1**（不得退 3 冒充未验证、不得退 0 伪绿、不得截断当通过）。旧明文 `.oracle.snap` 不作验收来源：单独存在或与 gz 并存都硬失败，检查门不就地迁移；迁移只在 `--oracle --update-snapshot`——先对全部机器编译求值合法，再整组落盘；既有 gz 解压后等价则不重写（字节与 mtime 稳定），不可信（含跨 zlib 版本字节差异）则按嵌入代码重建；旧明文在 gz 原子替换成功且预校验通过后才删除 |
-| 迹线门 | 每个 `traces/*.oracle` 重放无 `FAIL`；`WARN` 只允许 target-ahead；**对每条记录的 `to` 求 `invariants`，任一 `False` 即 `FAIL invariant <prop> #<n>`（退 2）**；判 `requiredWitnesses` 连续序列命中，未触达报 `UNVERIFIED`（退 3）；`requiredWitnesses` 非空而语料为空 → `UNVERIFIED`+`strict=no`（不得跳过即绿） |
-| 图门 | `bounded=True` 用 `samples` 前缀 BFS + 义务/不变式/死路 + 最短反例；`bounded=False` 只查声明前缀并报告假设；**无条件输出 `WITNESS DEFERRED <n>`；`n>0` 时置 `strict=no`**（**图不判见证，也不得自报 `UNVERIFIED`**） |
-| 退出码 | `0` 全 PASS（strict pass，全部机器都 strict pass）；`1` 用法错误；`2` 有 FAIL；`3` 有 `UNVERIFIED`/`WARN`，**或存在因无语料而跳过（零证据）的机器**（非绿，不计 strict pass） |
-| 屏障组合判定 | 某机器 strict pass ⇔ 该机器 `graph` 无失败行（退出码 ∈ {0,3}）**且**其全部语料 `tracecheck` 退 `0` **且**有语料；`WITNESS DEFERRED` 与 `graph` 自身 `strict=no` 对屏障**中性** |
+| 编译门 | `ghc -Wall` 编译 `Oracle` + `SpecOracle` 成功。警告如实报告，不得主张零 warning |
+| 迹线门 | 每个 `traces/*.oracle` 重放通过。对每段初态和每条记录的 `to` 检查 `invariants`，任一 `False` 即 `FAIL invariant <prop> #<n>`（退 2）。检查 `requiredWitnesses` 的连续序列，未触达报 `UNVERIFIED`（退 3）。缺少语料按 §4.4 判定。 |
+| 图门 | 用 `samples` 探索 `bound` 声明的前缀，检查不变式、进展义务和死路，并报告最短反例；前缀中没有任何不变式也失败。`bounded=False` 仍只检查有限前缀，并报告公平性假设。始终输出 `WITNESS DEFERRED <n>`；`n>0` 时置 `strict=no`。图门不判见证，也不自报 `UNVERIFIED` |
+| 退出码 | 驱动与共享屏障的退出码映射见 §4.4 |
+| 屏障组合判定 | 按 §4.4 汇总编译、视图、图、迹线和评审。按 §8 核实语料来源 |
 | 负控门 | `test_spec_oracle.py` 覆盖 §5 全矩阵，每类必被拒 |
-| 视图门 | `RENDERED:<name>` 围栏与驱动 render 一致（仅视图） |
-| 评审门 | 评审材料哈希新鲜、无未闭环 `BLOCKING` |
+| 视图门 | `RENDERED-ORACLE:<name>` 围栏与驱动 render 一致（仅视图） |
+| 评审门 | 使用 `spec_review.py --oracle` 生成材料、留档和检查。findings 首行保存材料里的 `hash: <16 位哈希>`，随后填写结论。留档须匹配当前模型、传递依赖及其他评审输入，无未闭环 `BLOCKING:` |
 
-旧代兼容显示：旧代门结论输出前缀 `[legacy]`，报告标注 `unverified`，不计入 strict pass。
+旧代兼容结果见 §0。
