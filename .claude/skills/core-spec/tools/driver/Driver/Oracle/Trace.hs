@@ -8,6 +8,7 @@
 -- `#0` 表示无行可指（整文件无记录 / 声明错误），真实行号一律 ≥1。
 module Driver.Oracle.Trace (errMapProblems, traceCheck) where
 
+import Control.Monad (when)
 import qualified Driver.Oracle.Labels as L
 import qualified Oracle as O
 import Data.Char (isAlphaNum, isSpace, isUpper)
@@ -94,6 +95,11 @@ type Bad = (String, String)
 at :: Int -> String -> String
 at n msg = "#" ++ show n ++ " " ++ msg
 
+checkInvariants :: Int -> String -> O.Model -> Either Bad ()
+checkInvariants n context m = case [ p | (p, ok) <- O.invariants m, not ok ] of
+  (p : _) -> Left ("invariant " ++ show p, at n (context ++ show m ++ " invariants 为 False"))
+  [] -> Right ()
+
 runLines :: String -> [(Int, String)] -> Either Bad St
 runLines machine = go (St Nothing [] [] 0)
   where
@@ -114,6 +120,8 @@ runLines machine = go (St Nothing [] [] 0)
 begin :: String -> Int -> St -> String -> Either Bad St
 begin machine n st body = case splitOn '|' body of
   [m, o, g] -> do
+    when (null m || null o) $
+      Left ("bad-observation", at n "BEGIN 的 machine 与 object 都不能为空")
     g' <- parseInt n "gen" g
     if g' < 1
       then Left ("bad-observation", at n ("gen 必须 >= 1：" ++ show g'))
@@ -127,13 +135,14 @@ begin machine n st body = case splitOn '|' body of
                   Left ("duplicate", at n ("同 (object, gen) 段重开：" ++ o ++ "|" ++ show g'))
               | g' < pg ->
                   Left ("foreign-generation", at n ("gen 回退：" ++ show pg ++ " -> " ++ show g'))
-              | otherwise -> Right (newSeg n machine o g' st)
-            Nothing -> Right (newSeg n machine o g' st)
+            _ -> newSeg n machine o g' st
   _ -> Left ("garbage", at n ("BEGIN 字段数错误：" ++ body))
 
-newSeg :: Int -> String -> String -> Int -> St -> St
-newSeg n machine o g' st =
-  st { stSeg = Just (Seg n machine o g' 1 0 0 [] (O.initialModel (O.Seed o g'))) }
+newSeg :: Int -> String -> String -> Int -> St -> Either Bad St
+newSeg n machine o g' st = do
+  let initial = O.initialModel (O.Seed o g')
+  checkInvariants n "BEGIN 初始构型=" initial
+  Right (st { stSeg = Just (Seg n machine o g' 1 0 0 [] initial) })
 
 -- | seq 的作用域是 (machine, object, gen, round)：round 变化即从 1 重新计数。
 expectedSeq :: Int -> Seg -> Integer
@@ -210,25 +219,19 @@ record machine n st body = case splitOn '|' body of
                                             Left ("step-mismatch",
                                                   at n ("seq=" ++ show q' ++ " effects expected="
                                                          ++ show effs' ++ " got=" ++ show effs))
-                                        | otherwise ->
-                                            -- 每条记录的 `to`（含末条）都必须满足 invariants（§5 `invariant`／§9 迹线门）
-                                            case [ p | (p, ok) <- O.invariants m2, not ok ] of
-                                              (p : _) ->
-                                                Left ("invariant " ++ show p,
-                                                      at n ("seq=" ++ show q' ++ " to=" ++ show m2
-                                                             ++ " invariants 为 False"))
-                                              [] ->
-                                                let seg' = seg
-                                                      { sgLastSeq = q'
-                                                      , sgRound = r'
-                                                      , sgCount = sgCount seg + 1
-                                                      , sgEvents = sgEvents seg ++ [O.obsEvent obs]
-                                                      , sgModel = m2
-                                                      }
-                                                in Right (st
-                                                     { stSeg = Just seg'
-                                                     , stRecords = stRecords st + 1
-                                                     })
+                                        | otherwise -> do
+                                            checkInvariants n ("seq=" ++ show q' ++ " to=") m2
+                                            let seg' = seg
+                                                  { sgLastSeq = q'
+                                                  , sgRound = r'
+                                                  , sgCount = sgCount seg + 1
+                                                  , sgEvents = sgEvents seg ++ [O.obsEvent obs]
+                                                  , sgModel = m2
+                                                  }
+                                            Right (st
+                                              { stSeg = Just seg'
+                                              , stRecords = stRecords st + 1
+                                              })
   _ -> Left ("bad-observation", at n "记录字段数错误（应为 9 字段）：" ++ body)
 
 endSeg :: String -> Int -> St -> String -> Either Bad St

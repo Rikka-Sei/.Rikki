@@ -121,23 +121,42 @@ class MarkdownDocument:
         parts.append(self.visible_text[cursor:end])
         return "".join(parts)
 
-    def section_span(self, level: int, title: str) -> tuple[int, int] | None:
+    def section_span(self, level: int, title: str, *,
+                     within: tuple[int, int] | None = None) -> tuple[int, int] | None:
         title = _heading_title(title)
         for index, heading in enumerate(self.headings):
-            if heading.level == level and heading.title == title:
-                end = next((h.start for h in self.headings[index + 1:] if h.level <= level),
-                           len(self.text))
-                return heading.end, end
+            if heading.level != level or heading.title != title:
+                continue
+            if within is not None and not within[0] <= heading.start < within[1]:
+                continue
+            end = next((h.start for h in self.headings[index + 1:] if h.level <= level),
+                       len(self.text))
+            return heading.end, end
         return None
 
-    def has_section_body(self, level: int, title: str) -> bool:
-        span = self.section_span(level, title)
-        if span is None:
-            return False
+    def has_section_body(self, level: int, title: str, *,
+                         within: tuple[int, int] | None = None) -> bool:
+        span = self.section_span(level, title, within=within)
+        return span is not None and self._has_section_body(span)
+
+    def _has_section_body(self, span: tuple[int, int]) -> bool:
         start, end = span
         return bool(self.visible_text[start:end].strip()) or any(
             start <= fence.start and fence.end <= end and fence.closed
             and fence.body(self.text).strip() for fence in self.fences)
+
+    def design_view_span(self) -> tuple[int, int] | None:
+        """只在第一章正文中查找设计图景，兼容项目自定的第一章标题。"""
+        first_section = next((heading for heading in self.headings
+                              if heading.level == 2 and heading.title.startswith("1. ")), None)
+        if first_section is None:
+            return None
+        span = self.section_span(2, first_section.title)
+        return self.section_span(3, "1.0 设计图景", within=span)
+
+    def has_design_view(self) -> bool:
+        span = self.design_view_span()
+        return span is not None and self._has_section_body(span)
 
 
 @dataclass(frozen=True)

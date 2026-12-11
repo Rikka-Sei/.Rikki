@@ -20,11 +20,13 @@ import Driver.Trace (traceCheck)
 import qualified Semantics as S
 import System.Environment (getArgs)
 import System.Exit (exitFailure)
-import System.IO (hPutStrLn, hSetEncoding, stderr, stdout, utf8)
+import System.IO (hPutStrLn, hSetEncoding, stderr, stdin, stdout, utf8)
 
 main :: IO ()
 main = do
+  hSetEncoding stdin utf8
   hSetEncoding stdout utf8
+  hSetEncoding stderr utf8
   args <- getArgs
   case args of
     ["properties"] -> mapM_ (putStrLn . propertyLine) S.propertyResults

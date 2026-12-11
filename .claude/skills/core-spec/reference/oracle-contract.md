@@ -20,7 +20,7 @@
 
 1. 新代按机器逐一 opt-in，不为迁移而改动未迁移的机器。
 2. 混合规格分别运行默认共享语义门和 `--oracle` 门，分别保留两代评审记录与验证结果。命令见 [验证流程](../SKILL.md#验证流程)。
-3. 某机器新代落地并全门绿后，原地删除该机器旧代块与旧代专属条文（不留“已被 Dxx 取代”补丁标记）。
+3. 某机器新代落地并全门绿后，迁移仍引用旧代的规格，再删除该机器的旧代块、标签、生成图及专属条文。按[产物失效与清理](../SKILL.md#产物失效与清理)处理对应评审、迹线和验收记录。共享旧迹线在剩余机器仍使用时保留。
 4. 旧代门遇到仅有旧迹线或迹线缺失时默认退出 `3`，报告为 `legacy/unverified`。有合法旧迹线时可用 `--allow-legacy` 获得兼容退出码 `0`，结论仍为 legacy。
 
 ---
@@ -180,9 +180,9 @@ data ProgressDecl
 - **禁止伪称无限状态证明**：报告写“前缀有界检查，非无限状态证明”，列出假设的公平性名。
 - 真实值校验由迹线重放承担，不由前缀枚举宣称。
 
-### 3.3 target-ahead（spec 领先实现）
+### 3.3 spec 领先实现
 
-实现未落地而 spec 已拍板时，判定报 `WARN`，不是 `FAIL`。任何 `WARN` 使本次结论为 `strict=no`；覆盖数值单列 target-ahead 格，不并入“已通过”。
+实现未落地时保持规格为 `Draft`，记录待补证据。迹线中的实际观察、后继或效果与模型不符时判 `FAIL`。缺少语料或声明的见证未触达时，按 §4.4 报 `UNVERIFIED`。
 
 ---
 
@@ -197,19 +197,19 @@ ORACLE <machine>|<object>|<gen>|<round>|<seq>|<observation>|<from>|<to>|<effects
 ORACLE-END <machine>|<object>|<gen>|<outcome>
 ```
 
-- 信封字段 `<machine>`/`<object>`/`<gen>`/`<round>`/`<seq>`/`<outcome>` 是简单 token（不含 `|`）。`gen`、`round`、`seq` 必须落在 `1` 到驱动的 `maxBound :: Int` 之间。
+- 信封字段用 `|` 分隔。`machine` 和 `object` 都须非空，`object` 可含空格。`gen`、`round`、`seq` 必须落在 `1` 到驱动的 `maxBound :: Int` 之间。
 - 迹线文件和驱动 stdin 使用 UTF-8。读取或解码失败按迹线门失败处理。
 - `<observation>` = `show Observation`；`<from>`/`<to>` = `show Model`；`<effects>` = `show [Effect]`（Haskell 列表，如 `[EffectA,EffectB]`，空表写 `[]`）。
 - 三类值均允许空格/逗号/括号/引号；**只禁 `|` 与 CR/LF**。记录按 `|` 切分，字段内部不再按逗号切分。
 - `<gen>`/`<round>` 必须等于 `obsGen`/`obsRound`（冗余校验，不等即 `envelope-mismatch`）。
 - `<seq>` 同一 `(machine, object, gen, round)` 内从 1 起、每次 +1；重复/跳号即拒。
 
-`outcome` ∈ `terminal` / `checkpoint` / `incomplete`，必须等于末条 `to` 的 `completion`。
+合法 END 的 `outcome` 为 `terminal` 或 `checkpoint`，须与末条 `to` 的 `completion` 一致。
 
 ### 4.2 BEGIN/END 语义
 
-- 一个 `(machine, object, gen)` 段由一对 BEGIN/END 包裹；END 后同 `object` 的记录必须开新段且 `gen` 递增；`gen` 回退即 `foreign-generation`。
-- **BEGIN/END 验证真实执行完成**：END 的 `outcome` 为 `incomplete` 即拒。
+- 一次只打开一个 `(machine, object, gen)` 段。一个合法 END 可结束整份语料，后续记录须由新的 BEGIN 开段。同一 `object` 的新段 `gen` 必须递增。重复报 `duplicate`，回退报 `foreign-generation`。
+- BEGIN 使用信封中的真实 `object` 和 `gen` 计算 `initialModel`，随即检查初态上的 `invariants`。初态违规报 `FAIL invariant <prop> #<BEGIN 行号>`。段内首条记录的 `from` 须等于该初态，后续记录的 `from` 须等于前一条的 `to`。
 - 非终止机器必须把**合法等待态**（可被外部暂停/继续的稳定态）声明为 `Checkpoint`；**瞬时在途态**保持 `Unfinished`，段止于 `Unfinished` 即拒。
 - 非终止机器没有 `Terminal` 构型，完成由 `Checkpoint` 承担；`states`/`terminalStates`/`events` **不是导出项**，驱动从 `samples`（事件集）与可达构型（按 `completion`）自行计算。
 
@@ -232,7 +232,7 @@ ORACLE-END sample|object-1|1|checkpoint
 | `0` | 全 PASS，且无 `FAIL`、无 `WARN`、无 `UNVERIFIED` | 是 |
 | `1` | 用法错误（缺机器名/参数非法） | 否 |
 | `2` | 存在 `FAIL`（拒绝矩阵/迹线不一致/图反例） | 否 |
-| `3` | 无 `FAIL`，但存在 `UNVERIFIED` 或 `WARN`（含 `WITNESS DEFERRED`） | **否** |
+| `3` | 无 `FAIL`，但存在 `UNVERIFIED`、`WARN` 或图门延后的正数见证 | **否** |
 
 - **`UNVERIFIED` 不等于绿**：它是“证据未触达/待补”，退出码 `3`，不得计入 strict pass，也不得当作成功（这正是要避免的伪证明）。
 - `--oracle` 屏障退出 `0` 表示机械门通过。退出 `3` 时报告视图、迹线、图或评审中的未验证项。退出 `2` 表示用法错误。驱动或评审进程失败、留档格式无效及当前留档中的未闭环 `BLOCKING:` 均使屏障退出 `1`，即使已有部分告警。缺少留档或哈希过期时，评审门返回 `3`。
@@ -252,16 +252,16 @@ ORACLE-END sample|object-1|1|checkpoint
 
 | case | 触发 | 新代要求 |
 |---|---|---|
-| `empty` | 输入无任何记录 | 拒 |
+| `empty` | 输入为空，或段内无记录 | 拒 |
 | `garbage` | 行不匹配 §4.1 语法 | 拒 |
 | `bad-observation` | 信封整数超出 `Int` 范围，或 `observation`/`from`/`to`/`effects` 不可 `Read`，或值内含 `|`/CR/LF，或必填字段缺失 | 拒 |
 | `trace-encoding` | 迹线无法读作 UTF-8 | 拒（驱动退 2） |
 | `not-enabled` | `step m o == Left NotEnabled`（不可达占位） | 拒 |
 | `obs-mismatch` | `step` 因观察值不符返回 `Left ObservedMismatch` | 拒（含期望 vs 观测） |
 | `after-terminal` | `completion m == Terminal` 后仍有记录 | 拒 |
-| `missing` | 记录在 BEGIN 前 / BEGIN 无 END / END 无 BEGIN | 拒 |
+| `missing` | 记录或 END 前没有打开的段，或前一段尚未结束就收到新 BEGIN，或已有记录的段缺 END | 拒 |
 | `duplicate` | `seq` 重复或跳号；同 `(object, gen)` 段重开 | 拒 |
-| `foreign-generation` | `gen` 回退；段内 `round` 回退；END 无后继新段 | 拒 |
+| `foreign-generation` | `gen` 回退或段内 `round` 回退 | 拒 |
 | `envelope-mismatch` | 信封 `gen`/`round` ≠ `obsGen`/`obsRound` | 拒 |
 | `machine-mismatch` | 记录 `machine` ≠ 语料机器 | 拒 |
 | `from-mismatch` | `from` ≠ 上一条 `to` | 拒（含期望/实际） |
@@ -270,7 +270,7 @@ ORACLE-END sample|object-1|1|checkpoint
 | `unmapped-error` | `obsRawErr` 原始身份不在 `ORACLE-ERRMAP` | 拒 |
 | `invalid-errmap` | `ORACLE-ERRMAP` 含未知目标，或有 `Err` 构造子缺少 raw 映射 | 拒（声明错误，驱动退 2） |
 | `bad-witness` | `requiredWitnesses` 含空路径 `[]`（不存在的事件名在类型化声明下不可表达，由编译期拒绝） | 拒（声明错误，退 2） |
-| `invariant` | 某条记录的 `to` 使 `invariants` 为 `False`（含末条 `to`） | 拒（`FAIL invariant <prop> #<n>`，退 2） |
+| `invariant` | BEGIN 初始化的构型或任一记录的 `to` 使 `invariants` 为 `False` | 拒（`FAIL invariant <prop> #<n>`，退 2） |
 
 
 ---
@@ -296,13 +296,14 @@ ORACLE-END sample|object-1|1|checkpoint
 
 ## 8. 实现闭环（generate → replay → 反例负控）
 
-采用 ORACLE 的严格验收须提供真实运行的迹线并记录其来源。屏障检查语料与模型的一致性，审计记录须给出语料关联的实际运行命令和结果。G8 仍由独立 reviewer 核对实现和实际测试，可使用这些记录作为证据。
+采用 ORACLE 的严格验收须提供真实运行的迹线并记录其来源。屏障检查语料与模型的一致性，审计记录须给出语料对应的实现提交或工作树差异、实际运行命令和结果。G8 仍由独立 reviewer 核对实现和实际测试，可使用这些记录作为证据。
 
 1. **generate**：实现真实执行时，观察点在迁移与效果触发处写 `.oracle` 语料（原始 `Observation`）。
-2. **replay**：屏障把语料喂给对应机器驱动；`FAIL` 即 spec↔实现漂移；`WARN` 标记 target-ahead。
+2. **replay**：屏障把语料喂给对应机器驱动。语料格式、观察值或迁移与契约不符时报告 `FAIL`。声明的见证未触达时报告 `UNVERIFIED`。
 3. **反例负控**：负例测试对 §5 每一类注入一个反例，必须全部被拒；任一未被拒即门红。
 4. 每一次实跑只采集原始身份与事实；不得照模型伪造后继或效果。
 5. 手工构造的语料只作工具测试夹具，不作为真实运行证据。
+6. 实现的采集协议或所验证行为变化时，核对语料仍能代表当前运行。机器更名时，为现行机器重新采集，语料文件名和记录中的机器名要一致。模型、错误映射或见证变化时，重新重放并核对覆盖。来源、适用性及覆盖均成立的语料可继续支持当前严格验收。失败语料先调查并留证，再按[产物失效与清理](../SKILL.md#产物失效与清理)处理。
 
 ---
 
@@ -322,7 +323,7 @@ ORACLE-END sample|object-1|1|checkpoint
 | 门 | 判据 |
 |---|---|
 | 编译门 | `ghc -Wall` 编译 `Oracle` + `SpecOracle` 成功。警告如实报告，不得主张零 warning |
-| 迹线门 | 每个 `traces/*.oracle` 重放无 `FAIL`；`WARN` 只允许 target-ahead；**对每条记录的 `to` 求 `invariants`，任一 `False` 即 `FAIL invariant <prop> #<n>`（退 2）**；判 `requiredWitnesses` 连续序列命中，未触达报 `UNVERIFIED`（退 3）；`requiredWitnesses` 非空而语料为空 → `UNVERIFIED`+`strict=no`（不得跳过即绿） |
+| 迹线门 | 每个 `traces/*.oracle` 重放通过。对每段初态和每条记录的 `to` 检查 `invariants`，任一 `False` 即 `FAIL invariant <prop> #<n>`（退 2）。检查 `requiredWitnesses` 的连续序列，未触达报 `UNVERIFIED`（退 3）。缺少语料按 §4.4 判定。 |
 | 图门 | 用 `samples` 探索 `bound` 声明的前缀，检查不变式、进展义务和死路，并报告最短反例；前缀中没有任何不变式也失败。`bounded=False` 仍只检查有限前缀，并报告公平性假设。始终输出 `WITNESS DEFERRED <n>`；`n>0` 时置 `strict=no`。图门不判见证，也不自报 `UNVERIFIED` |
 | 退出码 | 驱动与共享屏障的退出码映射见 §4.4 |
 | 屏障组合判定 | 按 §4.4 汇总编译、视图、图、迹线和评审。按 §8 核实语料来源 |

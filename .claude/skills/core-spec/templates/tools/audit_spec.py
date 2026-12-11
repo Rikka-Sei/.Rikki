@@ -51,6 +51,9 @@ _STATE_DIAGRAM = re.compile(r"stateDiagram(?:-v2)?(?=\s|;|$)")
 _TABLE_DELIMITER = re.compile(r":?-+:?")
 _TABLE_BLOCK = re.compile(r"^ {0,3}(?:>|#{1,6}(?:[ \t]|$)|(?:[-+*]|\d{1,9}[.)])[ \t])")
 _DECISION_ID = re.compile(r"D\d{2}")
+_INPUT_MATRIX_TITLE = re.compile(
+    r"(?:\d+(?:\.\d+)*\.?[ \t]+)?外部输入域矩阵(?:[ \t]*[（(][^\n]*[）)])?"
+)
 
 
 def _count_errors(count: object) -> list[str]:
@@ -89,6 +92,30 @@ def _sections_errors(label: str, sections: object) -> list[str]:
         if not isinstance(section, str) or not re.fullmatch(r"\*|[1-9][0-9]*", section):
             errors.append(f"{label} 元素必须是章节号或 '*'")
             break
+    return errors
+
+
+def _pattern_errors(label: str, pattern: object) -> list[str]:
+    if not isinstance(pattern, str):
+        return [f"{label} 必须是字符串"]
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        return [f"{label} 正则非法: {exc}"]
+    return []
+
+
+def _glob_errors(label: str, globs: object) -> list[str]:
+    if not isinstance(globs, list):
+        return [f"{label} 必须是字符串 list"]
+    errors = []
+    for index, glob in enumerate(globs):
+        if not isinstance(glob, str) or not glob or "\0" in glob:
+            errors.append(f"{label}[{index}] 必须是非空路径模式")
+        elif pathlib.Path(glob).anchor:
+            errors.append(f"{label}[{index}] 必须使用相对 repo_root 的路径模式")
+        elif not pathlib.Path(glob).parts:
+            errors.append(f"{label}[{index}] 必须包含相对 repo_root 的路径模式")
     return errors
 
 
@@ -159,13 +186,11 @@ def _validate_manifest(manifest: dict) -> list[str]:
                     if not isinstance(occ, dict):
                         errors.append(f"{label} 必须是对象")
                         continue
-                    for occ_key in ("pattern", "count", "sections", "reason"):
-                        if occ_key not in occ:
-                            errors.append(f"{label} 缺少键: {occ_key}")
-                    if isinstance(occ.get("reason"), str) and not occ["reason"].strip():
+                    errors.extend(_pattern_errors(f"{label}.pattern", occ.get("pattern")))
+                    if not isinstance(occ.get("reason"), str) or not occ["reason"].strip():
                         errors.append(f"{label}.reason 必须是非空字符串")
                     errors.extend(_count_errors(occ.get("count")))
-                    errors.extend(_sections_errors(label, occ.get("sections")))
+                    errors.extend(_sections_errors(f"{label}.sections", occ.get("sections")))
         latest = manifest.get("latest_decision")
         if isinstance(latest, int) and latest >= 1:
             expected = [f"D{i:02d}" for i in range(1, latest + 1)]
@@ -181,18 +206,8 @@ def _validate_manifest(manifest: dict) -> list[str]:
             if not isinstance(contract, dict):
                 errors.append(f"{label} 必须是对象")
                 continue
-            for contract_key in ("pattern", "source_globs"):
-                if contract_key not in contract:
-                    errors.append(f"{label} 缺少键: {contract_key}")
-            if isinstance(contract.get("pattern"), str):
-                try:
-                    re.compile(contract["pattern"])
-                except re.error as exc:
-                    errors.append(f"{label}.pattern 正则非法: {exc}")
-            if isinstance(contract.get("source_globs"), list):
-                for glob_pattern in contract["source_globs"]:
-                    if not isinstance(glob_pattern, str):
-                        errors.append(f"{label}.source_globs 元素必须是字符串")
+            errors.extend(_pattern_errors(f"{label}.pattern", contract.get("pattern")))
+            errors.extend(_glob_errors(f"{label}.source_globs", contract.get("source_globs")))
             count = contract.get("count", 1)
             errors.extend(_count_errors(count))
     anchors = manifest.get("test_anchors", [])
@@ -204,9 +219,7 @@ def _validate_manifest(manifest: dict) -> list[str]:
             if "name" not in anchor or not isinstance(anchor["name"], str) \
                     or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", anchor["name"]):
                 errors.append(f"test_anchors[{index}].name 必须是合法函数标识符")
-            globs = anchor.get("source_globs")
-            if not isinstance(globs, list) or not all(isinstance(glob, str) and glob for glob in globs):
-                errors.append(f"test_anchors[{index}].source_globs 必须是字符串 list")
+            errors.extend(_glob_errors(f"test_anchors[{index}].source_globs", anchor.get("source_globs")))
             if not isinstance(anchor.get("required", True), bool):
                 errors.append(f"test_anchors[{index}].required 必须是布尔值")
     barriers = manifest.get("barriers", [])
@@ -489,19 +502,18 @@ def _check_occurrences(label: str, occurrences: list, masked: str,
                        whitelist_spans: list[tuple[int, int]],
                        expect_zero: bool) -> list[str]:
     errors: list[str] = []
+    known_sections = {_section_number(title) for title, _, _ in spans}
     for index, occurrence in enumerate(occurrences):
-        if not isinstance(occurrence, dict):
+        pattern = occurrence["pattern"]
+        count = occurrence["count"]
+        sections = occurrence["sections"]
+        missing = set(sections) - known_sections - {"*"}
+        if missing:
+            names = ", ".join(f"§{section}" for section in sorted(missing, key=int))
+            errors.append(f"{label}[{index}].sections 引用不存在的章节: {names}")
             continue
-        pattern = occurrence.get("pattern", "")
-        count = occurrence.get("count", 1)
-        sections = occurrence.get("sections", ["*"])
-        try:
-            compiled = re.compile(pattern)
-        except re.error:
-            continue
-        matches = list(compiled.finditer(masked))
         selected = []
-        for match in matches:
+        for match in re.finditer(pattern, masked):
             if whitelist_spans and _contains_whitelisted(match, whitelist_spans):
                 continue
             section = _section_at(spans, match.start())
@@ -517,10 +529,14 @@ def _check_occurrences(label: str, occurrences: list, masked: str,
     return errors
 
 
-def _search_source_files(repo_root: pathlib.Path, globs: list[str], pattern: str) -> tuple[int, list[pathlib.Path]]:
+def _search_source_files(
+    repo_root: pathlib.Path, globs: list[str], pattern: str,
+) -> tuple[int, list[pathlib.Path], int, list[pathlib.Path]]:
     compiled = re.compile(pattern)
     total = 0
     files: list[pathlib.Path] = []
+    scanned = 0
+    unreadable: list[pathlib.Path] = []
     for glob_pattern in globs:
         for path in sorted(repo_root.glob(glob_pattern)):
             if not path.is_file():
@@ -528,16 +544,19 @@ def _search_source_files(repo_root: pathlib.Path, globs: list[str], pattern: str
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
+                unreadable.append(path)
                 continue
+            scanned += 1
             found = len(compiled.findall(text))
             if found:
                 total += found
                 files.append(path)
-    return total, files
+    return total, files, scanned, unreadable
 
-def _check_input_matrix(masked: str) -> list[str]:
+def _check_input_matrix(document: MarkdownDocument) -> list[str]:
     """G6：外部输入域矩阵节存在性检查（存量 spec 缺失仅 warning，渐进收敛）。"""
-    if "外部输入域矩阵" in masked:
+    if any(heading.level >= 2 and _INPUT_MATRIX_TITLE.fullmatch(heading.title)
+           for heading in document.headings):
         return []
     return ["外部输入域矩阵节缺失（G6：存量 spec 下一次行为变更时必须补齐；新建 spec 必须有）"]
 
@@ -554,15 +573,17 @@ def _check_contracts(label: str, contracts: list, repo_root: pathlib.Path,
         pattern = contract.get("pattern", "")
         globs = contract.get("source_globs", [])
         count = contract.get("count", 1)
-        try:
-            actual, files = _search_source_files(repo_root, globs, pattern)
-        except re.error:
-            continue
+        actual, files, scanned, unreadable = _search_source_files(repo_root, globs, pattern)
         message: str | None = None
         if expect_zero:
             if actual:
                 names = ", ".join(str(path.relative_to(repo_root)) for path in files[:5])
                 message = f"{label}[{index}] 旧契约 pattern 必须零命中，实际 {actual} 次: {names}"
+            elif unreadable:
+                names = ", ".join(str(path.relative_to(repo_root)) for path in unreadable[:5])
+                message = f"{label}[{index}] 无法核对旧契约，源码不可读: {names}"
+            elif not scanned:
+                message = f"{label}[{index}] source_globs 未扫描到源码，无法核对旧契约"
         else:
             problem = _count_matches(count, actual)
             if problem:
@@ -780,6 +801,9 @@ def load_audit_inputs(manifest_path: pathlib.Path) -> tuple[dict, str, pathlib.P
     base_dir = manifest_path.parent
     spec_file = (base_dir / manifest["spec_file"]).resolve()
     repo_root = (base_dir / manifest["repo_root"]).resolve()
+    if manifest.get("audit_baseline") in ("g0-design-v1", "g0-design-v2") and base_dir.match("docs/specs/*/tools"):
+        if spec_file == (base_dir / "spec.md").resolve() or repo_root == base_dir.parents[1]:
+            raise ValueError("v1/v2 审计清单仍指向旧模板路径，请核对 spec_file 和 repo_root 的实际入口")
     try:
         spec_text = spec_file.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
@@ -826,8 +850,8 @@ def run_audit(manifest_path: str | pathlib.Path) -> tuple[list[str], list[str]]:
     errors.extend(_check_scope_format(document))
     spans, headings = _section_spans(document)
 
-    if not document.has_section_body(3, "1.0 设计图景"):
-        errors.append("缺少设计图景正文: ### 1.0 设计图景")
+    if not document.has_design_view():
+        errors.append("缺少设计图景正文: §1 下的 ### 1.0 设计图景")
 
     errors.extend(_check_required_sections(headings, manifest["required_sections"]))
 
@@ -848,7 +872,7 @@ def run_audit(manifest_path: str | pathlib.Path) -> tuple[list[str], list[str]]:
             errors.append(f"禁止 pattern 命中 {len(matches)} 次: {pattern!r}")
 
 
-    warnings.extend(_check_input_matrix(masked))
+    warnings.extend(_check_input_matrix(document))
     errors.extend(_check_requirements(
         masked, spans, manifest["requirement_prefix"], manifest["min_requirements"]))
 

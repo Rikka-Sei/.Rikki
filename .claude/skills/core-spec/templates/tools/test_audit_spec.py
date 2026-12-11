@@ -160,6 +160,49 @@ class AuditTemplateSelfTest(unittest.TestCase):
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("设计图景", completed.stdout)
 
+    def test_legacy_default_paths_do_not_audit_a_shadow_spec(self):
+        with tempfile.TemporaryDirectory() as workspace:
+            root = pathlib.Path(workspace)
+            tools_dir = root / "docs/specs/sample/tools"
+            tools_dir.mkdir(parents=True)
+            (tools_dir.parent / "spec.md").write_text("# 缺少规格章节\n", encoding="utf-8")
+            manifest = {**_base_manifest(), "audit_baseline": "g0-design-v2", "repo_root": "../.."}
+            manifest_path = _write_fixture(tools_dir, VALID_SPEC, manifest)
+            result = _run(root, manifest_path)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("旧模板路径", result.stdout)
+
+            # 经明确配置的其他入口仍可使用。
+            (tools_dir.parent / "project-contract.md").write_text(VALID_SPEC, encoding="utf-8")
+            manifest.update(spec_file="../project-contract.md", repo_root="../../../..")
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            result = _run(root, manifest_path)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_design_view_in_another_chapter_does_not_satisfy_g0(self):
+        start = VALID_SPEC.index("### 1.0 设计图景")
+        end = VALID_SPEC.index("### 1.1 目标")
+        misplaced = VALID_SPEC[:start] + "现行 spec 契约。\n\n" + VALID_SPEC[end:]
+        misplaced = misplaced.replace("错误表。", "错误表。\n\n" + VALID_SPEC[start:end])
+        with self._fixture(spec_text=misplaced) as (_, tmp, manifest_path):
+            completed = _run(tmp, manifest_path)
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("缺少设计图景正文: §1", completed.stdout)
+
+    def test_g6_is_based_on_a_real_matrix_heading(self):
+        for content, missing in (
+            ("问题见外部输入域矩阵。", True),
+            ("```md\n### 3.4 外部输入域矩阵\n```", True),
+            ("> ### 3.4 外部输入域矩阵", True),
+            ("### 3.4 外部输入域矩阵（有效输入）\n当前矩阵。", False),
+        ):
+            with self.subTest(content=content):
+                spec = VALID_SPEC.replace("状态机文本。", "状态机文本。\n\n" + content)
+                with self._fixture(spec_text=spec) as (_, tmp, manifest_path):
+                    completed = _run(tmp, manifest_path)
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                self.assertEqual("外部输入域矩阵节缺失" in completed.stdout, missing)
+
     def test_html_comments_cannot_supply_required_structure(self):
         design_title = "### 1.0 设计图景"
         design_body = "入口 -> 操作者检查 spec -> 成功: 记录结论; 失败: 返回错误。\nspec 是唯一权威。"
@@ -263,6 +306,50 @@ class AuditTemplateSelfTest(unittest.TestCase):
         with self._fixture() as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+    def test_occurrence_rules_reject_invalid_patterns_and_missing_sections(self):
+        for key in ("required_occurrences", "forbidden_occurrences"):
+            for override, expected in (
+                ({"pattern": "["}, "pattern 正则非法"),
+                ({"sections": ["1", "11"]}, "sections 引用不存在的章节: §11"),
+            ):
+                with self.subTest(key=key, override=override):
+                    manifest = _base_manifest()
+                    manifest["decisions"][0][key] = [{
+                        "pattern": "未使用的术语", "count": {"max": 0}, "sections": ["1"],
+                        "reason": "检验有效章节", **override,
+                    }]
+                    with self._fixture(manifest=manifest) as (_, tmp, manifest_path):
+                        completed = _run(tmp, manifest_path)
+                    self.assertNotEqual(completed.returncode, 0)
+                    self.assertIn(f"{key}[0].{expected}", completed.stdout)
+
+    def test_occurrence_rules_allow_explicit_sections_beyond_the_template(self):
+        manifest = _base_manifest()
+        manifest["decisions"][0]["forbidden_occurrences"] = [{
+            "pattern": "未使用的术语", "count": {"max": 0}, "sections": ["11"],
+            "reason": "检查项目补充章节",
+        }]
+        with self._fixture(spec_text=VALID_SPEC + "\n## 11. 项目补充\n有效内容。\n",
+                           manifest=manifest) as (_, tmp, manifest_path):
+            completed = _run(tmp, manifest_path)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+    def test_malformed_code_pattern_and_absolute_test_glob_are_schema_errors(self):
+        manifest = _base_manifest()
+        manifest["code_contracts"] = [{"pattern": None, "source_globs": ["src/*.go"]}]
+        with self._fixture(manifest=manifest) as (_, tmp, manifest_path):
+            manifest["test_anchors"] = [{"name": "TestAnchor", "source_globs": [str(tmp / "*.go"), "."]}]
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            for script in (AUDIT, BARRIERS):
+                with self.subTest(script=script.name):
+                    completed = _run(tmp, manifest_path, script)
+                    self.assertNotEqual(completed.returncode, 0)
+                    output = completed.stdout + completed.stderr
+                    self.assertIn("code_contracts[0].pattern 必须是字符串", output)
+                    self.assertIn("test_anchors[0].source_globs[0] 必须使用相对 repo_root", output)
+                    self.assertIn("test_anchors[0].source_globs[1] 必须包含相对 repo_root", output)
+                    self.assertNotIn("Traceback", output)
 
     def test_missing_section_fails(self):
         spec = VALID_SPEC.replace("## 5. 错误模型", "")
@@ -798,6 +885,29 @@ class AuditTemplateSelfTest(unittest.TestCase):
         with self._fixture(manifest=manifest, files=files) as (_, tmp, manifest_path):
             completed = _run(tmp, manifest_path)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+    def test_obsolete_contract_requires_a_live_scan_scope(self):
+        manifest = self._authoritative_anchor_manifest({
+            "name": "TestTracker",
+            "source_globs": ["src/*_test.go"],
+        })
+        manifest["obsolete_code_contracts"] = [{
+            "pattern": r"MarkIdentityResolved",
+            "source_globs": ["src/tracker.go"],
+        }]
+        files = {"src/tracker_test.go": "package tracker\nimport \"testing\"\nfunc TestTracker(t *testing.T) {}\n"}
+        for spec, current_manifest, expected_code in (
+            (AUTHORITATIVE_SPEC, manifest, 1),
+            (VALID_SPEC, {**manifest, "spec_status": "draft"}, 0),
+        ):
+            with self.subTest(status=current_manifest["spec_status"]), self._fixture(
+                spec_text=spec, manifest=current_manifest, files=files
+            ) as (_, tmp, manifest_path):
+                completed = _run(tmp, manifest_path)
+                self.assertEqual(completed.returncode, expected_code, completed.stdout + completed.stderr)
+                self.assertIn("obsolete_code_contracts[0] source_globs 未扫描到源码", completed.stdout)
+                (tmp / "src/tracker.go").write_text("package tracker\n", encoding="utf-8")
+                self.assertEqual(_run(tmp, manifest_path).returncode, 0)
 
     def test_code_contract_match_passes(self):
         manifest = _base_manifest()

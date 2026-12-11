@@ -22,6 +22,7 @@
 
 新代（``--oracle``）使用 ORACLE 模型、标签、错误身份映射和同代依赖。
 留档名带 ``.oracle`` 段（``reviews/<name>.oracle.prompt.md`` / ``<name>.oracle.review.md``）。
+  python spec_review.py <spec-dir> --prune [--apply]   # 盘点或清理已退役机器的评审文件
 """
 from __future__ import annotations
 
@@ -81,7 +82,7 @@ def _check_review_file_names(document: MarkdownDocument, kind: str,
                              machines: dict[str, str]) -> None:
     other = "SEMANTICS" if kind == "ORACLE" else "ORACLE"
     other_names = (name for name, _ in _paired_fences(document, other, "haskell")
-                   if other != "ORACLE" or spec_barrier._valid_file_component(name))
+                   if spec_barrier._valid_file_component(name))
     claimed: dict[str, tuple[str, str]] = {}
     for candidate_kind, names in ((kind, machines), (other, other_names)):
         for name in names:
@@ -133,16 +134,13 @@ def review_source(spec_text: str) -> tuple[str, str]:
     """提取在评审材料中单列的设计图景及其余可见正文。"""
     document = scan(spec_text)
     excluded = _excluded_spans(document)
-    for index, heading in enumerate(document.headings):
-        if heading.level != 3 or heading.title != "1.0 设计图景":
-            continue
-        design_end = next((following.start for following in document.headings[index + 1:]
-                           if following.level <= 3), len(spec_text))
-        design = _source_without_spans(spec_text, heading.end, design_end, excluded)
-        excluded = sorted([*excluded, (heading.start, design_end)])
-        break
-    else:
-        design = ""
+    design = ""
+    span = document.design_view_span()
+    if span is not None:
+        start, end = span
+        heading = next(heading for heading in document.headings if heading.end == start)
+        design = _source_without_spans(spec_text, start, end, excluded)
+        excluded = sorted([*excluded, (heading.start, end)])
     return design, _source_without_spans(spec_text, 0, len(spec_text), excluded)
 
 
@@ -173,10 +171,10 @@ class ReviewMaterial:
 
 
 def review_material(spec_text: str, spec_name: str, name: str, code: str,
-                    generation: str) -> ReviewMaterial:
+                    generation: str, *, inputs: spec_barrier.SpecInputs | None = None) -> ReviewMaterial:
     stack = (f"{spec_name}/{name}",) if spec_name else ()
     _, imports = spec_barrier.resolve_corespec_imports(
-        code, stack=stack, module_name=generation)
+        code, stack=stack, module_name=generation, inputs=inputs)
     if generation == "Oracle":
         labels = spec_barrier.extract_oracle_labels(spec_text, name)
         errmap = spec_barrier.extract_errmap(spec_text, name)
@@ -324,9 +322,10 @@ def cmd_record(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, findings: path
     return 0
 
 
-def cmd_check(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, oracle: bool = False) -> int:
+def cmd_check(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, oracle: bool = False,
+              *, inputs: spec_barrier.SpecInputs | None = None) -> int:
     spec_md = spec_dir / "spec.md"
-    spec_text = spec_md.read_text(encoding="utf-8")
+    spec_text = spec_md.read_text(encoding="utf-8") if inputs is None else inputs.read(spec_md)
     generation = "Oracle" if oracle else "Semantics"
     machine_kind = "ORACLE" if oracle else "SEMANTICS"
     machines = machine_blocks(spec_text, generation)
@@ -345,7 +344,8 @@ def cmd_check(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, oracle: bool = 
             recorded_hash = review.get("hash", "")
             if not re.fullmatch(r"[0-9a-f]{16}", recorded_hash):
                 return fail(f"评审门失败：{name} 留档哈希格式无效")
-            h = review_material(spec_text, spec_dir.name, name, code, generation).fingerprint()
+            h = review_material(spec_text, spec_dir.name, name, code, generation,
+                                inputs=inputs).fingerprint()
             if recorded_hash == h:
                 blocking = [ln.strip() for ln in review["body"].splitlines()
                             if ln.strip().startswith(BLOCKING_PREFIX)]
@@ -363,6 +363,94 @@ def cmd_check(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, oracle: bool = 
     return spec_barrier.ORACLE_UNVERIFIED_RC if unverified else 0
 
 
+def _generated_review_stem(path: pathlib.Path, suffix: str) -> str | None:
+    """从评审工具写出的标题或留档元信息确认文件归属。"""
+    if suffix == ".prompt.md":
+        with path.open(encoding="utf-8") as source:
+            title = source.readline().rstrip("\r\n")
+        match = re.fullmatch(r"# 评审材料：(.+)（(Semantics|Oracle|(?:Oracle )?语义哈希 [0-9a-f]{16})）",
+                             title)
+        if match:
+            generation = "ORACLE" if match[2].startswith("Oracle") else "SEMANTICS"
+            return _review_stem(match[1], generation)
+        return None
+    review = load_review(path)
+    if not review or not review.get("name") or "hash" not in review:
+        return None
+    generation = review.get("generation", "Semantics")
+    if generation in ("Semantics", "Oracle"):
+        return _review_stem(review["name"], generation.upper())
+    return None
+
+
+def _report_nested_reviews(reviews_dir: pathlib.Path) -> None:
+    root = reviews_dir.resolve()
+    directories = [root]
+    while directories:
+        directory = directories.pop()
+        for path in sorted(directory.iterdir()):
+            if path.is_symlink():
+                continue
+            if path.is_dir():
+                if path.resolve() == path:
+                    directories.append(path)
+            elif directory != root and path.name.endswith((".review.md", ".prompt.md")) and path.is_file():
+                print(f"[查看] reviews/{path.relative_to(root).as_posix()} 位于历史子目录，"
+                      "请核对归属后清理。仍在使用的机器须改用单个文件名并重新评审留档")
+
+
+def cmd_prune(spec_dir: pathlib.Path, reviews_dir: pathlib.Path, apply: bool = False) -> int:
+    """盘点两代都已无主的评审文件，显式应用时才删除。"""
+    if reviews_dir.is_symlink() or (reviews_dir.exists() and not reviews_dir.is_dir()):
+        return fail(f"无法盘点评审文件，reviews/ 须为普通目录：{reviews_dir}")
+    if reviews_dir.is_dir():
+        _report_nested_reviews(reviews_dir)
+    spec_text = (spec_dir / "spec.md").read_text(encoding="utf-8")
+    document = scan(spec_text)
+    if not document.visible_text.strip() or any(not fence.closed for fence in document.fences):
+        return fail("规格正文为空或有未闭合围栏，无法判定退役机器")
+    active = {
+        spec_barrier._file_name_key(_review_stem(name, generation.upper()))
+        for generation in ("Semantics", "Oracle")
+        for name in machine_blocks(spec_text, generation)
+    }
+    # Markdown 容器可能吞掉模型标记。原文仍提到的名字留给人工核对。
+    mentioned = {
+        spec_barrier._file_name_key(_review_stem(name, kind))
+        for kind, name in re.findall(r"<!--[ \t]*(SEMANTICS|ORACLE):(\S+)[ \t]+(?:BEGIN|END)\b",
+                                     spec_text)
+    }
+    candidates = []
+    if reviews_dir.is_dir():
+        for path in sorted(reviews_dir.iterdir()):
+            match = re.fullmatch(r"(.+)(\.(?:prompt|review)\.md)", path.name)
+            if match is None:
+                continue
+            if path.is_symlink() or not path.is_file():
+                continue
+            key = spec_barrier._file_name_key(match[1])
+            if key in active:
+                continue
+            if key in mentioned:
+                print(f"[查看] reviews/{path.name} 正文仍出现同名模型标记")
+                continue
+            try:
+                stem = _generated_review_stem(path, match[2])
+            except UnicodeDecodeError:
+                stem = None
+            if stem == match[1]:
+                candidates.append(path)
+            else:
+                print(f"[查看] reviews/{path.name} 无法确认归属")
+    for path in candidates:
+        if apply:
+            path.unlink(missing_ok=True)
+        label = "已清理" if apply else "可清理"
+        print(f"[{label}] reviews/{path.name} 对应机器已退役或更名")
+    print(f"[盘点] 无现行机器的评审文件 {len(candidates)} 份")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="core-spec 评审门（人工或 AI 辅助）")
     parser.add_argument("spec_dir")
@@ -370,11 +458,20 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--emit", action="store_true", help="生成评审材料")
     g.add_argument("--record", metavar="FINDINGS", help="核对 findings 首行的所审哈希并留档")
     g.add_argument("--check", action="store_true", help="门：校验留档新鲜且无阻断项")
+    g.add_argument("--prune", action="store_true", help="盘点两代已退役机器的评审文件")
+    parser.add_argument("--apply", action="store_true", help="与 --prune 同用，删除盘点确认归属的文件")
+    parser.add_argument("--input-snapshot", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--model", default="", help="评审所用模型名（写入留档）")
     parser.add_argument("--name", default="", help="要写入留档的预言机名；多台时必填")
     parser.add_argument("--oracle", action="store_true",
                         help="评审 ORACLE 新代机器，留档名带 .oracle 段（默认评审 SEMANTICS）")
     args = parser.parse_args(argv)
+    if args.apply and not args.prune:
+        parser.error("--apply 仅用于 --prune")
+    if args.input_snapshot and not args.check:
+        parser.error("--input-snapshot 仅用于 --check")
+    if args.prune and (args.oracle or args.name or args.model):
+        parser.error("--prune 同时盘点两代，直接指定规格目录即可")
 
     spec_dir = (REPO_ROOT / args.spec_dir).resolve()
     reviews_dir = spec_dir / "reviews"
@@ -382,13 +479,27 @@ def main(argv: list[str] | None = None) -> int:
         return fail(f"spec.md 不存在：{spec_dir / 'spec.md'}")
 
     try:
-        if args.emit:
-            return cmd_emit(spec_dir, reviews_dir, args.oracle)
         if args.check:
-            return cmd_check(spec_dir, reviews_dir, args.oracle)
-        return cmd_record(spec_dir, reviews_dir, pathlib.Path(args.record), args.model, args.name,
-                          args.oracle)
-    except (OSError, ValueError, spec_barrier.CorespecImportError) as exc:
+            inputs = None
+            if args.input_snapshot:
+                snapshot = json.load(sys.stdin)
+                if not isinstance(snapshot, dict) or any(
+                    not pathlib.Path(path).is_absolute() or not isinstance(source, str)
+                    for path, source in snapshot.items()
+                ):
+                    return fail("无效的评审输入快照，必须为绝对路径到文本的映射")
+                inputs = spec_barrier.SpecInputs(snapshot=snapshot)
+            return cmd_check(spec_dir, reviews_dir, args.oracle, inputs=inputs)
+        if args.prune and not args.apply:
+            return cmd_prune(spec_dir, reviews_dir)
+        with spec_barrier.update_lock(spec_dir):
+            if args.prune:
+                return cmd_prune(spec_dir, reviews_dir, apply=True)
+            if args.emit:
+                return cmd_emit(spec_dir, reviews_dir, args.oracle)
+            return cmd_record(spec_dir, reviews_dir, pathlib.Path(args.record), args.model, args.name,
+                              args.oracle)
+    except (OSError, ValueError, spec_barrier.CorespecImportError, spec_barrier.GateError) as exc:
         return fail(str(exc))
 
 

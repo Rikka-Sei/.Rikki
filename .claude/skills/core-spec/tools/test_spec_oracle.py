@@ -221,10 +221,11 @@ invariants m =
     waitOk
       | fixtureMode == 2 = False
       | fixtureMode == 4 = mWaitMs m > 0
+      | fixtureMode == 18 = mPhase m /= PStart || mObject m /= show (2 :: Int)
       | otherwise = mWaitMs m >= 0
     -- Property coverage fixtures exercise the false branches for each declaration.
     refOk
-      | fixtureMode == 11 = False
+      | fixtureMode == 11 = mPhase m /= PHold
       | otherwise = mPhase m /= PHold || not (null (mRef m))
 
 -- 身份 token 由非字符串字面量派生；真实身份只从迹线 read。
@@ -425,12 +426,13 @@ VARIANTS = {
     "boundary-terminal-enabled": (15, None, None),
     "boundary-terminal": (16, None, None),
     "boundary-deadend": (17, None, None),
+    "invfail-seed": (18, None, None),
 }
 
 # For each declared property, a registered variant must violate it; normal mode
 # supplies the passing examples used by the corresponding acceptance checks.
 PROP_VIOLATION_VARIANTS = {
-    "PWaitPositive": ["invfail", "invfail-late"],
+    "PWaitPositive": ["invfail", "invfail-late", "invfail-seed"],
     "PRefWhenHeld": ["invfail-ref"],
 }
 
@@ -735,6 +737,12 @@ class TracecheckAcceptTests(OracleDriverTestBase):
         corpus = render_trace([rec(1, 1, obs("EvNoop", at=0), a0, a0, "[]")], outcome="checkpoint")
         self.expect_accept(corpus)
 
+    def test_object_identity_can_contain_spaces(self):
+        object_ = "tool fixture"
+        current = model(object_=object_)
+        records = [rec(1, 1, obs("EvNoop", object_=object_), current, current, object_=object_)]
+        self.expect_accept(render_trace(records, outcome="checkpoint", object_=object_))
+
     def test_round_advance_resets_seq(self):
         """同一段内 round 前进合法（EvNewRound 真实推进 mRound）；seq 作用域随 round 重置为 1。"""
         self.expect_accept(render_trace(round_advance_records(), outcome="checkpoint"))
@@ -754,6 +762,16 @@ class TracecheckParseEnvelopeTests(OracleDriverTestBase):
     def test_empty_segment_rejected(self):
         """段内零记录 = 无执行证据，必须拒（BEGIN/END 包着的空段不算完成）。"""
         self.expect_reject(render_trace([], outcome="checkpoint"), "empty")
+
+    def test_empty_segment_identity_rejected(self):
+        for machine, object_ in ((MACHINE, ""), ("", OBJECT)):
+            with self.subTest(machine=machine, object_=object_):
+                current = model(object_=object_)
+                records = [rec(1, 1, obs("EvNoop", object_=object_), current, current,
+                               machine=machine, object_=object_)]
+                corpus = render_trace(records, outcome="checkpoint", machine=machine, object_=object_)
+                failure = self.expect_reject(corpus, "bad-observation", args=["tracecheck", machine])
+                self.assertRegex(failure, r"^FAIL bad-observation #1\b")
 
     def test_nonpositive_envelope_numbers_rejected(self):
         """gen/round/seq 从 1 起；0 或负数不得被数值解析放行（§4.1/§4.2）。"""
@@ -1006,9 +1024,29 @@ class TracecheckTransitionTests(OracleDriverTestBase):
 
 
 # ---------------------------------------------------------------------------
-# §5 `invariant` / §9 迹线门：每条记录的 `to` 都必须满足 invariants（含末条）
+# §5 `invariant` / §9 迹线门：每段初态与每条记录的 `to` 都必须满足 invariants
 # ---------------------------------------------------------------------------
 class TraceInvariantGateTests(OracleDriverTestBase):
+    def test_tracecheck_rejects_invalid_initial_model_for_observed_seed(self):
+        variant = "invfail-seed"
+        graph = self.run_driver("graph", variant=variant)
+        self.assertEqual(graph.returncode, 0, self.out(graph))
+
+        # 图门的抽象 seed 为对象 1。对象 2 的真实段初态不合法，首步 EvHold 却能走到合法构型。
+        object_ = "2"
+        initial = model(object_=object_)
+        after = model(object_=object_, phase="PHold", refs=("1",), last=100)
+        records = [rec(1, 1, obs("EvHold", object_=object_, at=100), initial, after,
+                       "[EffectA]", object_=object_)]
+        bad_segment = render_trace(records, outcome="checkpoint", object_=object_)
+        prefix = legit_checkpoint_trace()
+        for preceding in ("", prefix):
+            with self.subTest(preceding=bool(preceding)):
+                failure = self.expect_reject(preceding + bad_segment, "invariant PWaitPositive",
+                                             variant=variant)
+                line = len(preceding.splitlines()) + 1
+                self.assertRegex(failure, rf"^FAIL invariant PWaitPositive #{line}\b")
+
     def test_tracecheck_rejects_to_violating_invariants(self):
         """任一记录的 `to` 使 `invariants` 为 False（含末条）→ `FAIL invariant <prop> #<n>`（退 2）。
         §4.4 定死 `#<n>` = **语料行号（1-based，整文件）**（可附 `seq=<seq>`）。
@@ -1024,17 +1062,10 @@ class TraceInvariantGateTests(OracleDriverTestBase):
                          msg="须报 FAIL invariant <prop> #<语料行号>（此例第 4 行）。输出：\n" + out)
 
     def test_tracecheck_rejects_ref_prop_violation(self):
-        """`invariant` 行也要覆盖另一个声明的性质：mode 11 让 `PRefWhenHeld` 为 False，
-        末条/首条记录（此处首条）的 `to` 违反它 → `FAIL invariant PRefWhenHeld #<行号>` + 退 2。"""
-        recs = [rec(1, 1, obs("EvNoop", at=0), model(), model(), "[]")]
-        corpus = render_trace(recs, outcome="checkpoint")
-        # BEGIN(1) / 记录(2) / END(3)：首条记录的 `to` 即违例
-        self.assertEqual(len(corpus.splitlines()), 3)
-        proc = self.run_driver("tracecheck", MACHINE, variant="invfail-ref", stdin_text=corpus)
-        out = self.out(proc)
-        self.assertEqual(proc.returncode, 2, msg="不变量被违反属 FAIL，须退 2。输出：\n" + out)
-        self.assertRegex(out, r"FAIL\s+invariant\s+PRefWhenHeld\s+#2\b",
-                         msg="须报 FAIL invariant PRefWhenHeld #<语料行号>（此例第 2 行）。输出：\n" + out)
+        """mode 11 的 `PRefWhenHeld` 在 EvHold 的后继上为 False，初态仍合法。"""
+        failure = self.expect_reject(legit_checkpoint_trace(), "invariant PRefWhenHeld",
+                                     variant="invfail-ref")
+        self.assertRegex(failure, r"^FAIL invariant PRefWhenHeld #3\b")
 
     def test_tracecheck_invariants_do_not_false_positive(self):
         """同一 mode 下，`to` 全部满足不变式的合法语料不得误报（含末条）。"""

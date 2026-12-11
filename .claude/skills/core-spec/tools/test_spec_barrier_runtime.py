@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import pathlib
 import re
 import subprocess
@@ -294,6 +295,42 @@ class SpecBarrierRuntimeTest(unittest.TestCase):
         self.assertFalse((fx["dir"] / "snapshots").exists())
         self.assertEqual(list((barrier.REPO_ROOT / ".tmp").glob("**/barrier-*.lock")), [],
                          "更新锁未清理")
+
+    def test_multimachine_update_failure_leaves_every_view_unchanged(self) -> None:
+        fx = self.make_spec(extra_machines=("second",))
+        markdown = fx["dir"] / "spec.md"
+        previous = markdown.read_bytes()
+        stub = DriverStub(render=[(0, "stateDiagram-v2\n  A --> B"), (2, "")])
+        code, output = self.run_cli([str(fx["dir"]), "--update-rendered"], stub)
+        self.assertEqual(code, 1, output)
+        self.assertEqual(markdown.read_bytes(), previous)
+
+    def test_allow_legacy_requires_the_view_anchor(self) -> None:
+        fx = self.make_spec(traces=(("good.trace", VALID_TRACE),))
+        markdown = fx["dir"] / "spec.md"
+        markdown.write_text(markdown.read_text(encoding="utf-8").split("<!-- RENDERED:")[0], encoding="utf-8")
+        code, output = self.run_cli([str(fx["dir"]), "--allow-legacy"], DriverStub())
+        self.assertEqual(code, LEGACY_UNVERIFIED_RC, output)
+        self.assertIn("锚点区块", output)
+
+    def test_wait_timeout_does_not_remove_live_lock(self) -> None:
+        with barrier.update_lock(self.work):
+            lock, = barrier.SCRATCH_ROOT.glob("barrier-*.lock")
+            os.utime(lock, (1, 1))
+            with self.assertRaisesRegex(TimeoutError, "等待更新锁超时"):
+                with barrier.update_lock(self.work, timeout=0):
+                    self.fail("等待者抢占了仍在使用的锁")
+            self.assertTrue(lock.is_file())
+        self.assertFalse(lock.exists())
+
+    def test_failed_atomic_write_cleans_temporary_file(self) -> None:
+        target = self.work / "spec.md"
+        target.write_text("现行正文\n", encoding="utf-8")
+        with mock.patch.object(barrier.os, "replace", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                barrier.atomic_write_text(target, "更新正文\n")
+        self.assertEqual(target.read_text(encoding="utf-8"), "现行正文\n")
+        self.assertEqual(list(self.work.glob(".spec.md.tmp*")), [])
 
     # ------------------------------------------------- 编译成功但性质求值异常
     def test_properties_driver_nonzero_exit_must_fail(self) -> None:

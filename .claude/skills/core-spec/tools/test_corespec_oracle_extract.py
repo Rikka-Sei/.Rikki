@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import pathlib
 import subprocess
 import sys
@@ -119,6 +120,12 @@ class DriverStub:
 
 class OracleFenceExtractTest(unittest.TestCase):
     """纯文本提取：闭合性、互不吞并、结构拒绝。"""
+
+    def test_both_label_formats_reject_duplicate_and_empty_entries(self) -> None:
+        for kind, extract in (("LABEL", barrier.extract_labels), ("ORACLE-LABEL", barrier.extract_oracle_labels)):
+            for content in ("state Ready = \n", "state Ready = 就绪\nstate Ready = 完成\n"):
+                with self.subTest(kind=kind, content=content), self.assertRaises(ValueError):
+                    extract(f"```{kind}:sample\n{content}```\n", "sample")
 
     def test_extract_oracles_reads_closed_block(self) -> None:
         text = oracle_block("machine-a", "module Oracle where\nx = 1\n")
@@ -622,7 +629,10 @@ class OracleCliTest(unittest.TestCase):
         """驱动退出 0 但输出为空：失败闭合（退 1），不得当通过。"""
         spec_dir = self.make_spec(("a",))
         for label, kwargs in (("graph", {"graph": (0, "")}),
-                              ("tracecheck", {"tracecheck": (0, "")})):
+                              ("tracecheck", {"tracecheck": (0, "")}),
+                              ("graph-without-protocol", {"graph": (0, "ordinary output\n")}),
+                              ("tracecheck-strict-no", {"tracecheck": (0, "STRICT no\n")}),
+                              ("tracecheck-no-records", {"tracecheck": (0, "STRICT yes\n")})):
             with self.subTest(mode=label):
                 stub = DriverStub(review=(0, ""), **kwargs)
                 rc, out = self.run_cli([str(spec_dir), "--oracle"], stub)
@@ -701,6 +711,57 @@ class OracleCliTest(unittest.TestCase):
         for name, view in (("a", one), ("b", two)):
             self.assertIn(f"<!-- RENDERED-ORACLE:{name} BEGIN -->\n```mermaid\n{view}\n```", text)
         self.assertFalse((spec_dir / "snapshots").exists())
+
+    def test_oracle_cli_update_rejects_missing_anchor(self) -> None:
+        spec_dir = self.make_spec(("a",), view_anchor=False)
+        markdown = spec_dir / "spec.md"
+        old = markdown.read_bytes()
+        stub = DriverStub()
+        rc, out = self.run_cli([str(spec_dir), "--oracle", "--update-rendered"], stub)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("缺少锚点", out)
+        self.assertEqual(markdown.read_bytes(), old)
+        self.assertEqual(stub.calls, [])
+
+    def test_oracle_cli_review_uses_compiled_inputs_and_detects_changes(self) -> None:
+        spec_dir = self.make_spec(("a",))
+        markdown = spec_dir / "spec.md"
+        old = markdown.read_text(encoding="utf-8").replace(
+            "module Oracle where\n", "module Oracle where\ncorespec import dependency b as Child\n")
+        markdown.write_text(old, encoding="utf-8")
+        dep = self.work / "docs/specs/dependency/spec.md"
+        dep.parent.mkdir(parents=True)
+        dep_text = oracle_block("b")
+        dep.write_text(dep_text, encoding="utf-8")
+        stub = DriverStub(review=(0, ""))
+
+        def change_dependency_during_review(cmd, **kwargs):
+            if "--check" in cmd:
+                self.assertIn("--input-snapshot", cmd)
+                self.assertEqual(json.loads(kwargs["input"]), {str(markdown): old, str(dep): dep_text})
+                dep.write_text(dep_text.replace("value = 1", "value = 2"), encoding="utf-8")
+            return stub(cmd, **kwargs)
+
+        rc, out = self.run_cli([str(spec_dir), "--oracle"], change_dependency_during_review)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("运行期间输入已改变", out)
+        self.assertNotIn("ORACLE 全部门绿", out)
+
+    def test_oracle_cli_update_preserves_concurrent_edits(self) -> None:
+        spec_dir = self.make_spec(("a",))
+        markdown = spec_dir / "spec.md"
+        edited = markdown.read_text(encoding="utf-8") + "\n新的规格内容。\n"
+        stub = DriverStub(render=(0, "stateDiagram-v2\n  A --> B"))
+
+        def edit_while_rendering(cmd, **kwargs):
+            if "render" in cmd:
+                markdown.write_text(edited, encoding="utf-8")
+            return stub(cmd, **kwargs)
+
+        rc, out = self.run_cli([str(spec_dir), "--oracle", "--update-rendered"], edit_while_rendering)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("运行期间输入已改变", out)
+        self.assertEqual(markdown.read_text(encoding="utf-8"), edited)
 
 if __name__ == "__main__":
     unittest.main()

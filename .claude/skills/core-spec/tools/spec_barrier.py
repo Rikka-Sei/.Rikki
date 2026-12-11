@@ -29,15 +29,15 @@ spec.md 是唯一规格源：Haskell 代码块直接嵌在 spec 的对应章节�
 一律判门失败，转非零退出码，不外泄异常）；语料缺失、为空或含非 TRACE 行同样直接拒绝，
 不得据"没有 FAIL"外推为通过。旧 v1 迹线语料只报 legacy 能力（unverified），不作为符合声明。
 
-前置：ghc 在 PATH。全部中间产物（编译目录、构建产物、锁文件）只落 repo/.tmp/core-spec，
-不污染 spec 目录、也不落系统临时目录。写入使用临时文件 + os.replace 原子替换；
-读路径对并发替换冲突重试。
+前置：ghc 在 PATH。编译目录、构建产物和锁文件集中在 repo/.tmp/core-spec。
+写入使用同目录临时文件 + os.replace 原子替换；读路径对并发替换冲突重试。
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
 import hashlib
+import json
 import os
 import pathlib
 import re
@@ -91,7 +91,7 @@ ORACLE_UNVERIFIED_RC = 3
 
 # ---------------------------------------------------------------------------
 # 并发保护（多进程同时运行本工具时安全）
-#   1. 写路径（--update-rendered）持跨进程互斥锁串行化；
+#   1. 生成图和评审产物的写入、清理持同一把跨进程互斥锁；
 #   2. 读路径对并发替换引发的短暂共享冲突重试。
 # 锁文件放 repo/.tmp/core-spec（按 spec 路径派生名字），不污染仓库其余路径。
 # ---------------------------------------------------------------------------
@@ -107,18 +107,8 @@ def update_lock(spec_dir: pathlib.Path, timeout: float = 120.0):
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            try:
-                age = time.time() - lock_path.stat().st_mtime
-            except OSError:
-                age = 0.0
-            if age > timeout:          # 崩溃残留的陈旧锁：清理后重试
-                try:
-                    lock_path.unlink()
-                except OSError:
-                    pass
-                continue
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"等待更新锁超时：{lock_path}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"等待更新锁超时：{lock_path}。确认持锁进程及相关写入已结束后清理残留锁")
             time.sleep(0.1)
     try:
         os.write(fd, str(os.getpid()).encode("ascii"))
@@ -127,16 +117,21 @@ def update_lock(spec_dir: pathlib.Path, timeout: float = 120.0):
         os.close(fd)
         try:
             lock_path.unlink()
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as exc:
+            print(f"[WARN] 更新锁释放失败：{lock_path}（{exc}）", file=sys.stderr)
 
 
 def atomic_write_text(path: pathlib.Path, content: str) -> None:
     """原子写：同目录临时文件 + os.replace；并发读者只见旧完整版或新完整版。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")
-    tmp.write_text(content, encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(content, encoding="utf-8", newline="\n")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def read_text_retry(path: pathlib.Path, attempts: int = 20, *, newline: str | None = None) -> str:
@@ -150,6 +145,32 @@ def read_text_retry(path: pathlib.Path, attempts: int = 20, *, newline: str | No
             last = exc
             time.sleep(0.05)
     raise last if last else OSError(f"无法读取：{path}")
+
+
+class SpecInputs:
+    """固定一次验收或渲染使用的输入，可将规格原文交给评审子进程。"""
+
+    def __init__(self, snapshot: dict[str, str] | None = None) -> None:
+        self._fixed = snapshot is not None
+        self._contents = dict(snapshot or {})
+
+    def read(self, path: pathlib.Path, *, newline: str | None = None) -> str:
+        key = str(path.absolute())
+        if key not in self._contents:
+            if self._fixed:
+                raise GateError(f"输入快照中缺少规格：{path}")
+            self._contents[key] = read_text_retry(path, newline="")
+        text = self._contents[key]
+        return norm_eol(text) if newline is None else text
+
+    def review_json(self) -> str:
+        return json.dumps({path: text for path, text in self._contents.items()
+                           if pathlib.Path(path).name == "spec.md"})
+
+    def require_unchanged(self) -> None:
+        for path, text in self._contents.items():
+            if read_text_retry(pathlib.Path(path), newline="") != text:
+                raise GateError(f"运行期间输入已改变，请重跑：{path}")
 
 
 def _stream_text(data: str | bytes | None) -> str:
@@ -232,22 +253,36 @@ def _named_fence(spec_text: str, kind: str, name: str) -> str | None:
     return fence.body(spec_text)
 
 
-def extract_labels(spec_text: str, name: str) -> dict:
-    """提取 ```LABEL:<name> 围栏：state/event/note 三类键值（工具侧领域标签）。"""
-    body = _named_fence(spec_text, "LABEL", name)
-    out = {"state": [], "event": [], "note": [], "detail": []}
+_LABEL_KEYS = ("state", "event", "detail", "note")
+
+
+def _extract_labels(spec_text: str, kind: str, name: str) -> dict[str, list[tuple[str, str]]]:
+    body = _named_fence(spec_text, kind, name)
+    out: dict[str, list[tuple[str, str]]] = {key: [] for key in _LABEL_KEYS}
     if body is None:
         return out
-    for line in body.splitlines():
-        line = line.strip()
-        if not line or "=" not in line:
+    seen: set[tuple[str, str]] = set()
+    for lineno, line in enumerate(body.splitlines(), start=1):
+        if not line.strip():
             continue
-        key, _, val = line.partition("=")
+        key, separator, value = line.partition("=")
         parts = key.split()
-        if len(parts) != 2 or parts[0] not in out:
-            continue
-        out[parts[0]].append((parts[1].strip(), val.strip()))
+        if not separator or len(parts) != 2 or parts[0] not in out:
+            if kind == "LABEL":
+                continue  # 存量旧代标签可含自由文本说明。
+            raise ValueError(f"{kind}:{name} 第 {lineno} 行须形如 '类别 名字 = 说明'：{line.strip()!r}")
+        category, token = parts
+        value = value.strip()
+        if not value or (category, token) in seen:
+            problem = "说明为空" if not value else "标签重复"
+            raise ValueError(f"{kind}:{name} 第 {lineno} 行 {category} {token} {problem}")
+        seen.add((category, token))
+        out[category].append((token, value))
     return out
+
+
+def extract_labels(spec_text: str, name: str) -> dict:
+    return _extract_labels(spec_text, "LABEL", name)
 
 
 def write_labels_module(tmp_path: pathlib.Path, labels: dict) -> None:
@@ -255,8 +290,7 @@ def write_labels_module(tmp_path: pathlib.Path, labels: dict) -> None:
     def pairs(key):
         out = []
         for k, v in labels.get(key, []):
-            esc = v.replace("\\", "\\\\").replace('"', '\\"')
-            out.append('("%s","%s")' % (k, esc))
+            out.append('("%s","%s")' % (_hs_escape(k), _hs_escape(v)))
         return ", ".join(out)
     code = (
         "module Labels (stateLabels, eventLabels, notes, detailLabels) where\n\n"
@@ -272,14 +306,6 @@ def write_labels_module(tmp_path: pathlib.Path, labels: dict) -> None:
     (tmp_path / "Labels.hs").write_text(code, encoding="utf-8", newline="\n")
 
 
-def extract_semantics(spec_text: str) -> list[tuple[str, str]]:
-    """从 spec.md 提取嵌入 Haskell 代码块：返回 (名称, 代码) 列表。"""
-    document = scan(spec_text)
-    return [(name, fence.body(spec_text))
-            for name, fence in marked_fences(document, "SEMANTICS", "haskell").items()]
-
-
-_ORACLE_LABEL_KEYS = ("state", "event", "detail", "note")
 _UNSAFE_FILENAME_CHAR = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
 _WINDOWS_DEVICE_STEM = re.compile(r"(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³])")
 
@@ -296,44 +322,30 @@ def _valid_file_component(name: str) -> bool:
             and _WINDOWS_DEVICE_STEM.fullmatch(stem.casefold()) is None)
 
 
-def extract_oracles(spec_text: str) -> list[tuple[str, str]]:
-    """提取 ORACLE 独立标记包裹的 Haskell 模型，并检查机器文件名。"""
+def _extract_machines(spec_text: str, kind: str) -> list[tuple[str, str]]:
     document = scan(spec_text)
-    blocks = marked_fences(document, "ORACLE", "haskell")
+    blocks = marked_fences(document, kind, "haskell")
     seen: set[str] = set()
     for name in blocks:
         if not _valid_file_component(name):
-            raise ValueError(f"ORACLE 机器名必须是安全的单个文件名：{name!r}")
+            raise ValueError(f"{kind} 机器名必须是安全的单个文件名：{name!r}")
         key = _file_name_key(name)
         if key in seen:
-            raise ValueError(f"重复的 ORACLE 机器文件名：{name}")
+            raise ValueError(f"重复的 {kind} 机器文件名：{name}")
         seen.add(key)
     return [(name, fence.body(spec_text)) for name, fence in blocks.items()]
 
 
-def extract_oracle_labels(spec_text: str, name: str) -> dict:
-    """提取 ```ORACLE-LABEL:<name> 围栏：state/event/detail/note 四类 ``(token, 说明)``。
+def extract_semantics(spec_text: str) -> list[tuple[str, str]]:
+    return _extract_machines(spec_text, "SEMANTICS")
 
-    结构非法（缺 ``=``、键名不在四类、或键不是「类别 + 名字」两段）即 ``ValueError``；
-    围栏缺席返回四类空桶（完整性由 render 门判定，不在提取层宽判）。
-    """
-    out: dict[str, list[tuple[str, str]]] = {k: [] for k in _ORACLE_LABEL_KEYS}
-    body = _named_fence(spec_text, "ORACLE-LABEL", name)
-    if body is None:
-        return out
-    for lineno, raw_line in enumerate(body.splitlines(), start=1):
-        line = raw_line.strip()
-        if not line:
-            continue
-        if "=" not in line:
-            raise ValueError(f"ORACLE-LABEL:{name} 第 {lineno} 行缺少 '='：{line!r}")
-        key, _, val = line.partition("=")
-        parts = key.split()
-        if len(parts) != 2 or parts[0] not in out:
-            raise ValueError(
-                f"ORACLE-LABEL:{name} 第 {lineno} 行键须为 state/event/detail/note + 名字：{line!r}")
-        out[parts[0]].append((parts[1].strip(), val.strip()))
-    return out
+
+def extract_oracles(spec_text: str) -> list[tuple[str, str]]:
+    return _extract_machines(spec_text, "ORACLE")
+
+
+def extract_oracle_labels(spec_text: str, name: str) -> dict:
+    return _extract_labels(spec_text, "ORACLE-LABEL", name)
 
 
 def extract_errmap(spec_text: str, name: str) -> list[tuple[str, str]]:
@@ -415,12 +427,13 @@ def spec_md_path(spec_name: str) -> pathlib.Path:
     return REPO_ROOT / "docs" / "specs" / spec_name / "spec.md"
 
 
-def load_semantics_block(spec_name: str, sem_name: str) -> str:
+def load_semantics_block(spec_name: str, sem_name: str, *, inputs: SpecInputs | None = None) -> str:
     path = spec_md_path(spec_name)
-    if not path.is_file():
+    if inputs is None and not path.is_file():
         raise CorespecImportError(f"找不到 spec：{path}")
     try:
-        blocks = dict(extract_semantics(read_text_retry(path)))
+        text = inputs.read(path) if inputs is not None else read_text_retry(path)
+        blocks = dict(extract_semantics(text))
     except ValueError as exc:
         raise CorespecImportError(f"{spec_name} 的 SEMANTICS 围栏非法：{exc}") from exc
     if sem_name not in blocks:
@@ -430,13 +443,14 @@ def load_semantics_block(spec_name: str, sem_name: str) -> str:
     return blocks[sem_name]
 
 
-def load_oracle_block(spec_name: str, machine: str) -> str:
+def load_oracle_block(spec_name: str, machine: str, *, inputs: SpecInputs | None = None) -> str:
     """新代：取对方 spec 的 ``ORACLE:<machine>`` 块（``module Oracle``）。"""
     path = spec_md_path(spec_name)
-    if not path.is_file():
+    if inputs is None and not path.is_file():
         raise CorespecImportError(f"找不到 spec：{path}")
     try:
-        blocks = dict(extract_oracles(read_text_retry(path)))
+        text = inputs.read(path) if inputs is not None else read_text_retry(path)
+        blocks = dict(extract_oracles(text))
     except ValueError as exc:
         raise CorespecImportError(f"{spec_name} 的 ORACLE 围栏非法：{exc}") from exc
     if machine not in blocks:
@@ -455,7 +469,7 @@ def rewrite_as_module(code: str, module_name: str, expected: str = "Semantics") 
 
 
 def resolve_corespec_imports(code: str, stack: tuple[str, ...] = (),
-                             *, module_name: str = "Semantics"
+                             *, module_name: str = "Semantics", inputs: SpecInputs | None = None
                              ) -> tuple[str, list[tuple[str, str]]]:
     """把 corespec import 行改写成 import qualified，并返回要一并编译的 (别名, 源码)。
 
@@ -488,7 +502,7 @@ def resolve_corespec_imports(code: str, stack: tuple[str, ...] = (),
                     f"别名 {alias}（{key}）的文件名与 {previous[0]}（{previous[1]}）冲突"
                 )
             seen_alias[file_key] = (alias, key)
-            imported = loader(spec_name, sem_name)
+            imported = loader(spec_name, sem_name, inputs=inputs)
             rewritten = rewrite_as_module(imported, alias, module_name)
             rewritten = walk(rewritten, walk_stack + (key,))
             modules.append((alias, rewritten))
@@ -502,71 +516,59 @@ def resolve_corespec_imports(code: str, stack: tuple[str, ...] = (),
 
 
 
+def _semantics_compile(spec_dir: pathlib.Path, name: str, code: str, tmp_path: pathlib.Path,
+                       inputs: SpecInputs):
+    try:
+        root_code, imported = resolve_corespec_imports(
+            code, stack=(f"{spec_dir.name}/{name}",), inputs=inputs)
+    except CorespecImportError as exc:
+        raise GateError(f"corespec import：{exc}") from exc
+    (tmp_path / "Semantics.hs").write_text(norm_eol(root_code), encoding="utf-8", newline="\n")
+    for alias, imported_code in imported:
+        (tmp_path / f"{alias}.hs").write_text(norm_eol(imported_code), encoding="utf-8", newline="\n")
+    if imported:
+        print(f"[IMPORT] {name} 展开 {', '.join(alias for alias, _ in imported)}", flush=True)
+    try:
+        labels = extract_labels(inputs.read(spec_dir / "spec.md"), name)
+    except ValueError as exc:
+        raise GateError(f"标签围栏非法：{exc}") from exc
+    write_labels_module(tmp_path, labels)
+
+    print(f"[BARRIER] 编译门 {name}", flush=True)
+    exe = tmp_path / "spec-driver.exe"
+    r = run([
+        "ghc", "-Wall", "-Werror=incomplete-patterns",
+        "-i", "-i" + str(tmp_path), "-i" + str(DRIVER_PATH.parent),
+        "-outputdir", str(tmp_path / "build"), "-o", str(exe), str(DRIVER_PATH),
+    ], cwd=REPO_ROOT)
+    if r.returncode != 0:
+        raise GateError(f"编译门失败：{name}（含穷尽匹配检查）")
+
+    def eval_sem(mode: str, stdin_text: str | None = None, allow_empty: bool = False) -> str:
+        completed = run([str(exe), mode], cwd=REPO_ROOT, stdin_text=stdin_text)
+        out = completed.stdout or ""
+        if completed.returncode != 0:
+            raise GateError(f"{mode} 进程退出码 {completed.returncode}（stdout {len(out)} 字节）")
+        if not out.strip() and not allow_empty:
+            raise GateError(f"{mode} 无输出")
+        return out
+
+    return eval_sem
+
+
 def check_semantics(spec_dir: pathlib.Path, name: str, code: str, update_rendered: bool,
-                    allow_legacy: bool = False) -> int:
-    """校验一台机器（一个 SEMANTICS 块）。
-
-    返回 1=门失败；3=仅旧 v1 迹线证据或无迹线证据（未验证）。
-    视图更新成功返回 0；allow_legacy 仅使有合法旧语料的检查返回 0，仍标注 [LEGACY]。
-    """
+                    allow_legacy: bool = False, *, inputs: SpecInputs | None = None) -> int:
+    """校验一台 SEMANTICS 机器，或者通过同一写入流程更新单台生成图。"""
+    inputs = inputs or SpecInputs()
+    if update_rendered:
+        return update_views(spec_dir, [(name, code)], inputs, oracle=False)
     traces_dir = spec_dir / "traces"
-
     SCRATCH_ROOT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="sem-", dir=SCRATCH_ROOT) as tmp:
-        tmp_path = pathlib.Path(tmp)
-        build_dir = tmp_path / "build"
-        exe = tmp_path / "spec-driver.exe"
-
         try:
-            root_code, imported = resolve_corespec_imports(
-                code, stack=(f"{spec_dir.name}/{name}",)
-            )
-        except CorespecImportError as exc:
-            return fail(f"corespec import：{exc}")
-        sem_file = tmp_path / "Semantics.hs"
-        sem_file.write_text(norm_eol(root_code), encoding="utf-8", newline="\n")
-        for alias, imported_code in imported:
-            (tmp_path / f"{alias}.hs").write_text(norm_eol(imported_code), encoding="utf-8", newline="\n")
-        if imported:
-            print(
-                f"[IMPORT] {name} 展开 {', '.join(alias for alias, _ in imported)}",
-                flush=True,
-            )
-        try:
-            labels = extract_labels(read_text_retry(spec_dir / "spec.md"), name)
-        except ValueError as exc:
-            return fail(f"标签围栏非法：{exc}")
-        write_labels_module(tmp_path, labels)
-
-        # 门 1：编译门（固定驱动 + 提取出的 Semantics 模块）
-        print(f"[BARRIER] 编译门 {name}", flush=True)
-        r = run([
-            "ghc", "-Wall", "-Werror=incomplete-patterns",
-            "-i" + str(tmp_path),
-            "-i" + str(DRIVER_PATH.parent),
-            "-outputdir", str(build_dir),
-            "-o", str(exe), str(DRIVER_PATH),
-        ], cwd=REPO_ROOT)
-        if r.returncode != 0:
-            return fail(f"编译门失败：{name}（含穷尽匹配检查）")
-
-        def eval_sem(mode: str, stdin_text: str | None = None, allow_empty: bool = False) -> str:
-            """求值嵌入代码；进程非零退出/超时/（默认）空输出都是受控门失败。"""
-            completed = run([str(exe), mode], cwd=REPO_ROOT, stdin_text=stdin_text)
-            out = completed.stdout or ""
-            if completed.returncode != 0:
-                raise GateError(f"{mode} 进程退出码 {completed.returncode}（stdout {len(out)} 字节）")
-            if not out.strip() and not allow_empty:
-                raise GateError(f"{mode} 无输出")
-            return out
-
-        if update_rendered:
-            try:
-                rendered = eval_sem("render")
-            except GateError as exc:
-                return fail(f"视图更新失败：{name} render 不可用（{exc}）（未落盘）")
-            with update_lock(spec_dir):
-                return update_rendered_fence(spec_dir / "spec.md", name, rendered)
+            eval_sem = _semantics_compile(spec_dir, name, code, pathlib.Path(tmp), inputs)
+        except GateError as exc:
+            return fail(str(exc))
         try:
             properties = eval_sem("properties")
         except GateError as exc:
@@ -590,8 +592,8 @@ def check_semantics(spec_dir: pathlib.Path, name: str, code: str, update_rendere
             rendered = eval_sem("render")
         except GateError as exc:
             return fail(f"视图门失败：{name} render 不可用（{exc}）")
-        vr = check_rendered_fence(spec_dir / "spec.md", name, rendered)
-        if vr != 0:
+        vr = check_rendered_fence(spec_dir / "spec.md", name, rendered, inputs=inputs)
+        if vr not in (0, LEGACY_UNVERIFIED_RC):
             return vr
 
         # 门 4：迹线门（旧 v1 语料：可核，但只证明 legacy 能力）
@@ -601,7 +603,7 @@ def check_semantics(spec_dir: pathlib.Path, name: str, code: str, update_rendere
             print(f"[WARN] 迹线门跳过：{machine_traces_dir} 无语料", flush=True)
         for trace in traces:
             print(f"[BARRIER] 迹线门 {name} trace {trace.name}", flush=True)
-            trace_text = read_text_retry(trace)
+            trace_text = inputs.read(trace)
             problem = trace_corpus_problem(trace_text)
             if problem:
                 return fail(f"迹线门失败：{trace.name} 语料不可核（{problem}）")
@@ -625,6 +627,8 @@ def check_semantics(spec_dir: pathlib.Path, name: str, code: str, update_rendere
             flush=True,
         )
         return LEGACY_UNVERIFIED_RC
+    if vr == LEGACY_UNVERIFIED_RC:
+        return LEGACY_UNVERIFIED_RC
     if allow_legacy:
         print(
             f"[LEGACY] 嵌入语义 {name}：仅旧 v1 迹线语料核验通过"
@@ -640,26 +644,26 @@ def check_semantics(spec_dir: pathlib.Path, name: str, code: str, update_rendere
     return LEGACY_UNVERIFIED_RC
 
 
-def _rendered_fences(spec_md: pathlib.Path, kind: str) -> tuple[MarkdownDocument, dict[str, Fence]]:
-    document = scan(read_text_retry(spec_md, newline=""))
+def _rendered_fences(spec_md: pathlib.Path, kind: str, *, inputs: SpecInputs | None = None
+                     ) -> tuple[MarkdownDocument, dict[str, Fence]]:
+    text = inputs.read(spec_md, newline="") if inputs is not None else read_text_retry(spec_md, newline="")
+    document = scan(text)
     return document, marked_fences(document, kind, "mermaid")
 
 
-def _check_rendered_fence(spec_md: pathlib.Path, name: str, rendered: str, *, oracle: bool) -> int:
+def _check_rendered_fence(spec_md: pathlib.Path, name: str, rendered: str, *, oracle: bool,
+                          inputs: SpecInputs | None = None) -> int:
     kind = "RENDERED-ORACLE" if oracle else "RENDERED"
     if not spec_md.is_file():
         return fail(f"spec.md 不存在：{spec_md}")
     try:
-        document, fences = _rendered_fences(spec_md, kind)
+        document, fences = _rendered_fences(spec_md, kind, inputs=inputs)
     except ValueError as exc:
         return fail(f"视图围栏非法：{exc}")
     fence = fences.get(name)
     if fence is None:
-        mode = "ORACLE " if oracle else ""
-        result = "（本次非 strict）" if oracle else ""
-        print(f"[WARN] {mode}视图门跳过：{spec_md.name} 无 {kind}:{name} 锚点区块{result}",
-              flush=True)
-        return ORACLE_UNVERIFIED_RC if oracle else 0
+        print(f"[UNVERIFIED] 视图门：{spec_md.name} 无 {kind}:{name} 锚点区块", flush=True)
+        return ORACLE_UNVERIFIED_RC if oracle else LEGACY_UNVERIFIED_RC
     if norm_eol(fence.body(document.text)).strip() != norm_eol(rendered).strip():
         flag = "--oracle " if oracle else ""
         return fail(f"视图漂移：spec.md 的 {kind}:{name} 区块与驱动 render 输出不一致；"
@@ -668,25 +672,26 @@ def _check_rendered_fence(spec_md: pathlib.Path, name: str, rendered: str, *, or
     return 0
 
 
-def check_rendered_fence(spec_md: pathlib.Path, name: str, rendered: str) -> int:
+def check_rendered_fence(spec_md: pathlib.Path, name: str, rendered: str, *,
+                         inputs: SpecInputs | None = None) -> int:
     """校验旧代生成图与驱动输出。"""
-    return _check_rendered_fence(spec_md, name, rendered, oracle=False)
+    return _check_rendered_fence(spec_md, name, rendered, oracle=False, inputs=inputs)
 
 
-def check_oracle_rendered_fence(spec_md: pathlib.Path, name: str, rendered: str) -> int:
+def check_oracle_rendered_fence(spec_md: pathlib.Path, name: str, rendered: str, *,
+                                inputs: SpecInputs | None = None) -> int:
     """校验 ORACLE 生成图。缺少视图锚点须记为未验证。"""
-    return _check_rendered_fence(spec_md, name, rendered, oracle=True)
+    return _check_rendered_fence(spec_md, name, rendered, oracle=True, inputs=inputs)
 
 
 def _update_rendered_fences(spec_md: pathlib.Path, kind: str,
-                            prepared: list[tuple[str, str]]) -> None:
-    document, fences = _rendered_fences(spec_md, kind)
+                            prepared: list[tuple[str, str]], *, inputs: SpecInputs | None = None) -> None:
+    document, fences = _rendered_fences(spec_md, kind, inputs=inputs)
     updates = {}
     for name, rendered in prepared:
         fence = fences.get(name)
         if fence is None:
-            print(f"[SKIP] spec.md 无 {kind}:{name} 锚点区块，跳过视图更新", flush=True)
-            continue
+            raise ValueError(f"spec.md 无 {kind}:{name} 锚点区块")
         indent = " " * fence.indent
         opener = document.text[fence.start:fence.body_start]
         line_end = re.search(r"(?:\r\n|\r|\n)$", opener)[0]
@@ -782,6 +787,17 @@ def _oracle_run_rc(r, *, mode: str, require_output: bool = True,
         return 1
     mapped = _oracle_map_rc(r.returncode, out, allow_witness_deferral=allow_witness_deferral,
                             classify_lines=classify_lines)
+    if mapped == 0 and r.returncode == DRIVER_OK and mode in ("graph", "tracecheck"):
+        strict_lines = [line.strip() for line in out.splitlines() if line.strip().startswith("STRICT ")]
+        if strict_lines != ["STRICT yes"]:
+            return fail(f"ORACLE {mode} 退出 0，但没有唯一的 STRICT yes")
+        if mode == "graph" and oracle_witness_count(out) != 0:
+            print("[UNVERIFIED] ORACLE 图驱动退出 0，但缺少唯一的 WITNESS DEFERRED 0", flush=True)
+            return ORACLE_UNVERIFIED_RC
+        if mode == "tracecheck" and not any(
+            re.fullmatch(r"TRACE \S+ records=[1-9][0-9]*", line.strip()) for line in out.splitlines()
+        ):
+            return fail("ORACLE tracecheck 退出 0，但未报告已重放的语料记录")
     if mapped == ORACLE_USAGE_RC:
         print(f"[USAGE] ORACLE {mode} 用法错：驱动退出码 {r.returncode}（屏障退 {ORACLE_USAGE_RC}）",
               file=sys.stderr, flush=True)
@@ -807,7 +823,8 @@ def oracle_witness_count(graph_text: str) -> int | None:
         return None
 
 
-def _oracle_compile(spec_dir: pathlib.Path, name: str, code: str, tmp_path: pathlib.Path):
+def _oracle_compile(spec_dir: pathlib.Path, name: str, code: str, tmp_path: pathlib.Path,
+                    inputs: SpecInputs):
     """编译一台 ORACLE 机器，返回 ``run_mode(mode_args, stdin=None) -> CompletedProcess``。
 
     在 tmp_path 内落地 ``Oracle.hs``、递归展开的别名模块与生成的
@@ -816,13 +833,14 @@ def _oracle_compile(spec_dir: pathlib.Path, name: str, code: str, tmp_path: path
     """
     try:
         root_code, imported = resolve_corespec_imports(
-            code, stack=(f"{spec_dir.name}/{name}",), module_name="Oracle")
+            code, stack=(f"{spec_dir.name}/{name}",), module_name="Oracle", inputs=inputs)
     except CorespecImportError as exc:
         raise OracleGateError(f"corespec import：{exc}") from exc
     spec_md = spec_dir / "spec.md"
     try:
-        labels = extract_oracle_labels(read_text_retry(spec_md), name)
-        errmap = extract_errmap(read_text_retry(spec_md), name)
+        text = inputs.read(spec_md)
+        labels = extract_oracle_labels(text, name)
+        errmap = extract_errmap(text, name)
     except ValueError as exc:
         raise OracleGateError(f"标签/映射围栏非法：{exc}") from exc
 
@@ -839,7 +857,7 @@ def _oracle_compile(spec_dir: pathlib.Path, name: str, code: str, tmp_path: path
     print(f"[BARRIER] ORACLE 编译门 {name}", flush=True)
     r = run([
         "ghc", "-Wall", "-Werror=incomplete-patterns",
-        "-i" + str(tmp_path),
+        "-i", "-i" + str(tmp_path),
         "-i" + str(ORACLE_DRIVER_PATH.parent),
         "-outputdir", str(build_dir),
         "-o", str(exe), str(ORACLE_DRIVER_PATH),
@@ -854,18 +872,19 @@ def _oracle_compile(spec_dir: pathlib.Path, name: str, code: str, tmp_path: path
     return run_mode
 
 
-def check_oracle(spec_dir: pathlib.Path, name: str, code: str) -> int:
+def check_oracle(spec_dir: pathlib.Path, name: str, code: str, *, inputs: SpecInputs | None = None) -> int:
     """ORACLE 检查门（一台机器）：编译、视图、图（含不变式）和迹线。
 
     返回屏障判定码：0=该机器 strict pass；1=有 FAIL；2=用法错；3=有 UNVERIFIED/WARN。
     FAIL 优先于未验证；迹线只喂 ``traces/<name>.oracle``（本机器语料），不得混装其它机器。
     """
+    inputs = inputs or SpecInputs()
     trace_path = spec_dir / "traces" / f"{name}.oracle"
     machine_unverified = False
     SCRATCH_ROOT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="oracle-", dir=SCRATCH_ROOT) as tmp:
         try:
-            run_mode = _oracle_compile(spec_dir, name, code, pathlib.Path(tmp))
+            run_mode = _oracle_compile(spec_dir, name, code, pathlib.Path(tmp), inputs)
         except OracleGateError as exc:
             return fail(str(exc))
 
@@ -880,7 +899,7 @@ def check_oracle(spec_dir: pathlib.Path, name: str, code: str) -> int:
         if render_rc == ORACLE_UNVERIFIED_RC:
             machine_unverified = True
         else:
-            vr = check_oracle_rendered_fence(spec_dir / "spec.md", name, render_run.stdout or "")
+            vr = check_oracle_rendered_fence(spec_dir / "spec.md", name, render_run.stdout or "", inputs=inputs)
             if vr not in (0, ORACLE_UNVERIFIED_RC):
                 return vr
             if vr == ORACLE_UNVERIFIED_RC:
@@ -927,7 +946,7 @@ def check_oracle(spec_dir: pathlib.Path, name: str, code: str) -> int:
         else:
             # 空文件（零记录）**不拦**：原样交驱动按 §5 ``empty`` 判 FAIL。
             try:
-                trace_text = read_text_retry(trace_path)
+                trace_text = inputs.read(trace_path)
             except UnicodeDecodeError as exc:
                 return fail(f"trace-encoding：{trace_path} 不是有效的 UTF-8（字节偏移 {exc.start}）")
             except OSError as exc:
@@ -956,42 +975,52 @@ def check_oracle(spec_dir: pathlib.Path, name: str, code: str) -> int:
     return 0
 
 
-def update_oracle_rendered(spec_dir: pathlib.Path, oracles: list[tuple[str, str]]) -> int:
-    """先渲染所有机器，再写回 spec.md；不构成 strict 证据。"""
+def update_views(spec_dir: pathlib.Path, machines: list[tuple[str, str]], inputs: SpecInputs,
+                 *, oracle: bool) -> int:
+    """先检查锚点并渲染整代机器，再一次写回规格。"""
+    spec_md = spec_dir / "spec.md"
+    kind = "RENDERED-ORACLE" if oracle else "RENDERED"
     prepared: list[tuple[str, str]] = []
-    SCRATCH_ROOT.mkdir(parents=True, exist_ok=True)
-    for name, code in oracles:
-        with tempfile.TemporaryDirectory(prefix="oracle-", dir=SCRATCH_ROOT) as tmp:
-            try:
-                run_mode = _oracle_compile(spec_dir, name, code, pathlib.Path(tmp))
-            except OracleGateError as exc:
-                return fail(f"ORACLE 视图更新失败：{exc}（未落盘）")
-            result = run_mode(["render"])
-            rendered = result.stdout or ""
-            if result.returncode != 0 or not rendered.strip():
-                return fail(f"ORACLE 视图更新失败：{name} render 不可用"
-                            f"（驱动退出码 {result.returncode}）（未落盘）")
-            prepared.append((name, rendered))
     try:
+        _, fences = _rendered_fences(spec_md, kind, inputs=inputs)
+        missing = [f"{kind}:{name}" for name, _ in machines if name not in fences]
+        if missing:
+            return fail(f"视图更新失败，缺少锚点：{', '.join(missing)}（未落盘）")
+        SCRATCH_ROOT.mkdir(parents=True, exist_ok=True)
+        for name, code in machines:
+            prefix = "oracle-" if oracle else "sem-"
+            with tempfile.TemporaryDirectory(prefix=prefix, dir=SCRATCH_ROOT) as tmp:
+                tmp_path = pathlib.Path(tmp)
+                if oracle:
+                    result = _oracle_compile(spec_dir, name, code, tmp_path, inputs)(["render"])
+                    rendered = result.stdout or ""
+                    if result.returncode != 0 or not rendered.strip():
+                        raise OracleGateError(f"{name} render 不可用（驱动退出码 {result.returncode}）")
+                else:
+                    rendered = _semantics_compile(spec_dir, name, code, tmp_path, inputs)("render")
+                prepared.append((name, rendered))
         with update_lock(spec_dir):
-            update_oracle_rendered_fences(spec_dir / "spec.md", prepared)
-    except ValueError as exc:
-        return fail(f"ORACLE 视图围栏非法：{exc}（未落盘）")
-    print("[UPDATE] ORACLE 只生成视图（未验证；不构成 strict 证据）", flush=True)
+            inputs.require_unchanged()
+            _update_rendered_fences(spec_md, kind, prepared, inputs=inputs)
+    except (GateError, OracleGateError, ValueError, OSError) as exc:
+        return fail(f"视图更新失败：{exc}（未落盘）")
     return 0
 
 
-def oracle_review_status(spec_dir: pathlib.Path) -> int:
-    """区分评审通过、留档待补和硬失败。"""
-    print("[BARRIER] ORACLE 评审门", flush=True)
-    r = run([sys.executable, str(SKILL_TOOLS / "spec_review.py"), str(spec_dir),
-             "--check", "--oracle"], cwd=REPO_ROOT)
+def review_status(spec_dir: pathlib.Path, inputs: SpecInputs, *, oracle: bool) -> int:
+    gate = "ORACLE 评审门" if oracle else "评审门"
+    print(f"[BARRIER] {gate}", flush=True)
+    cmd = [sys.executable, str(SKILL_TOOLS / "spec_review.py"), str(spec_dir), "--input-snapshot"]
+    if oracle:
+        cmd.append("--oracle")
+    r = run([*cmd, "--check"], cwd=REPO_ROOT, stdin_text=inputs.review_json())
+    inputs.require_unchanged()
     if r.returncode == 0:
-        print("[PASS] ORACLE 评审门（ORACLE 留档新鲜，无阻断项）", flush=True)
+        print(f"[PASS] {gate}（留档匹配本次输入，无阻断项）", flush=True)
         return 0
-    if r.returncode == ORACLE_UNVERIFIED_RC:
+    if oracle and r.returncode == ORACLE_UNVERIFIED_RC:
         return ORACLE_UNVERIFIED_RC
-    return fail(f"ORACLE 评审门失败（退出码 {r.returncode}）")
+    return fail(f"{gate}失败（退出码 {r.returncode}，见上方评审输出）")
 
 
 def run_oracle(spec_dir: pathlib.Path, update_rendered: bool) -> int:
@@ -1001,10 +1030,11 @@ def run_oracle(spec_dir: pathlib.Path, update_rendered: bool) -> int:
     缺评审留档时返回 ``ORACLE_UNVERIFIED_RC``（未验证 ≠ 通过）。
     """
     spec_md = spec_dir / "spec.md"
+    inputs = SpecInputs()
     if not spec_md.is_file():
         return fail(f"spec.md 不存在：{spec_md}")
     try:
-        oracles = extract_oracles(read_text_retry(spec_md))
+        oracles = extract_oracles(inputs.read(spec_md))
     except ValueError as exc:
         return fail(f"ORACLE 围栏提取失败：{exc}")
     if not oracles:
@@ -1012,6 +1042,10 @@ def run_oracle(spec_dir: pathlib.Path, update_rendered: bool) -> int:
     for name, code in oracles:
         if not re.search(r"^module\s+Oracle\b", code, re.MULTILINE):
             return fail(f"嵌入块 {name} 必须声明 module Oracle（固定驱动静态 import）")
+    if shutil.which("ghc") is None:
+        return fail("ghc 不在 PATH")
+    if update_rendered:
+        return update_views(spec_dir, oracles, inputs, oracle=True)
 
     # 误路由：traces 下有 .oracle 语料，其文件名不是已声明的机器。
     declared = {name for name, _ in oracles}
@@ -1023,13 +1057,9 @@ def run_oracle(spec_dir: pathlib.Path, update_rendered: bool) -> int:
                     f"未知机器语料（误路由）：{path.name}（已声明机器："
                     f"{', '.join(sorted(declared)) or '无'}）")
 
-    if update_rendered:
-        return update_oracle_rendered(spec_dir, oracles)
-    if shutil.which("ghc") is None:
-        return fail("ghc 不在 PATH")
     unverified = False
     for name, code in oracles:
-        rc = check_oracle(spec_dir, name, code)
+        rc = check_oracle(spec_dir, name, code, inputs=inputs)
         if rc == 0:
             continue
         if rc == ORACLE_USAGE_RC:
@@ -1037,7 +1067,7 @@ def run_oracle(spec_dir: pathlib.Path, update_rendered: bool) -> int:
         if rc != ORACLE_UNVERIFIED_RC:
             return rc                      # FAIL 优先：立即暴露
         unverified = True                  # 视图/迹线/图未验证：记下并继续扫其余机器
-    review_rc = oracle_review_status(spec_dir)
+    review_rc = review_status(spec_dir, inputs, oracle=True)
     if review_rc == ORACLE_UNVERIFIED_RC:
         unverified = True
     elif review_rc != 0:
@@ -1051,28 +1081,14 @@ def run_oracle(spec_dir: pathlib.Path, update_rendered: bool) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="core-spec 内嵌可执行语义屏障")
-    parser.add_argument("spec_dir")
-    parser.add_argument("--update-rendered", action="store_true",
-                        help="只更新 spec.md 内的生成图，不运行完整验证")
-    parser.add_argument("--allow-legacy", action="store_true",
-                        help="仅有旧 v1 迹线证据时兼容返回 0（仍打印 [LEGACY]，不计入 strict 合规）")
-    parser.add_argument("--oracle", action="store_true",
-                        help="走 ORACLE 新代门（ORACLE:<machine> 围栏 + SpecOracle 驱动）；"
-                             "缺省仍是旧代 SEMANTICS 路径，两者互不影响")
-    args = parser.parse_args(argv)
-
-    spec_dir = (REPO_ROOT / args.spec_dir).resolve()
-    if args.oracle:
-        return run_oracle(spec_dir, args.update_rendered)
-
+def run_semantics(spec_dir: pathlib.Path, update_rendered: bool, allow_legacy: bool) -> int:
     spec_md = spec_dir / "spec.md"
+    inputs = SpecInputs()
     if not spec_md.is_file():
         return fail(f"spec.md 不存在：{spec_md}")
 
     try:
-        semantics = extract_semantics(read_text_retry(spec_md))
+        semantics = extract_semantics(inputs.read(spec_md))
     except ValueError as exc:
         return fail(f"SEMANTICS 围栏提取失败：{exc}")
     if not semantics:
@@ -1082,26 +1098,22 @@ def main(argv: list[str] | None = None) -> int:
             return fail(f"嵌入块 {sname} 必须声明 module Semantics（固定驱动静态 import）")
     if shutil.which("ghc") is None:
         return fail("ghc 不在 PATH")
+    if update_rendered:
+        return update_views(spec_dir, semantics, inputs, oracle=False)
 
     # 逐机器聚合：未验证（3）不得短路掉后面机器的真失败（1），反之亦然由硬失败优先。
     unverified = False
     for name, code in semantics:
-        rc = check_semantics(spec_dir, name, code, args.update_rendered, args.allow_legacy)
+        rc = check_semantics(spec_dir, name, code, False, allow_legacy, inputs=inputs)
         if rc == 0:
             continue
         if rc != LEGACY_UNVERIFIED_RC:
             return rc                      # 硬失败：立即暴露
         unverified = True                  # 未验证：继续扫描，给后续机器的失败优先权
 
-    # 评审门（每 spec 一次）：人工或 AI 辅助评审；门只确定性校验——
-    # 留档与设计图/语义/标签哈希一致，且无未闭环阻断项。
-    if not args.update_rendered:
-        print("[BARRIER] 评审门", flush=True)
-        r = run([sys.executable, str(SKILL_TOOLS / "spec_review.py"), str(spec_dir), "--check"],
-                cwd=REPO_ROOT)
-        if r.returncode != 0:
-            return fail("评审门失败：见上方输出（需 --emit 生成材料、评审后 --record 写入）")
-        print("[PASS] 评审门（留档新鲜，无阻断项）", flush=True)
+    review_rc = review_status(spec_dir, inputs, oracle=False)
+    if review_rc != 0:
+        return review_rc
     if unverified:
         print(
             f"[UNVERIFIED] 本次有 SEMANTICS 机器未验证，不计入 strict 合规"
@@ -1110,6 +1122,25 @@ def main(argv: list[str] | None = None) -> int:
         )
         return LEGACY_UNVERIFIED_RC
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="core-spec 内嵌可执行语义屏障")
+    parser.add_argument("spec_dir")
+    parser.add_argument("--update-rendered", action="store_true",
+                        help="只更新 spec.md 内的生成图，不运行完整验证")
+    parser.add_argument("--allow-legacy", action="store_true",
+                        help="旧 v1 迹线和视图均可核验时兼容返回 0（不计入 strict 合规）")
+    parser.add_argument("--oracle", action="store_true", help="选择 ORACLE 门，默认使用旧代 SEMANTICS")
+    args = parser.parse_args(argv)
+
+    spec_dir = (REPO_ROOT / args.spec_dir).resolve()
+    try:
+        if args.oracle:
+            return run_oracle(spec_dir, args.update_rendered)
+        return run_semantics(spec_dir, args.update_rendered, args.allow_legacy)
+    except (GateError, OSError, UnicodeError) as exc:
+        return fail(str(exc))
 
 
 if __name__ == "__main__":
