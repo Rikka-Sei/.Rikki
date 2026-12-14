@@ -109,12 +109,14 @@ core-spec 模板使用说明：
 
 ## 10. 验证
 
+验证入口见[验证清单](tools/audit_manifest.json)与[本地工具说明](tools/README.md)。
+
 - 从本规格目录运行 `python tools/test_audit_spec.py`、`python tools/audit_spec.py`、`python tools/barriers.py`。
 - 有 SEMANTICS 模型时，从仓库根运行 `python .claude/skills/core-spec/tools/spec_barrier.py docs/specs/<spec-name>`。
 - 有 ORACLE 模型时，从仓库根运行 `python .claude/skills/core-spec/tools/spec_barrier.py docs/specs/<spec-name> --oracle`。
 - 有两代模型时分别运行两条共享命令，按代记录结果。无模型时将共享语义门和评审门标为不适用。
 - 评审用 `python .claude/skills/core-spec/tools/spec_review.py docs/specs/<spec-name>` 加 `--emit`、`--record findings.md` 或 `--check`。ORACLE 每一步都加 `--oracle`。findings 首行填写材料中的 `hash: <16 位哈希>`，随后填写评审结论。
-- [列出与清单一致的测试锚点及验收证据。适用 ORACLE 严格验收时附真实迹线的来源。]
+- [列出与清单一致的测试锚点，就近链接测试文件和验收记录。适用 ORACLE 严格验收时附真实迹线的来源。]
 
 ---
 
