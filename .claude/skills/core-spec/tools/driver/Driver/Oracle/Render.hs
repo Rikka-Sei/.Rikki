@@ -2,10 +2,10 @@
 --
 -- 图里**不** dump 完整构型：同一 (from,to) 相位的边合并成一条，标签 = 事件标签
 -- ＋效果 ＋ guard 差异 summary（取自 from 构型的 marks/标签）。这样
--- 「同相位、同事件但效果/守卫不同」不会画成同一条无差异的边；而完整事实
--- （full obs/from/to/effects）由 Snapshot 承担，避免大 bound 下把图撑爆。
+-- 「同相位、同事件但效果/守卫不同」不会画成同一条无差异的边；
+-- 完整构型只在图门的反例里报告。
 --
--- 名字全集取自可达构型的 phase、samples 的事件、marks 的 detail；
+-- 状态与详情标签取自前缀内构型，事件标签取自 samples；图只画前缀保留的边。
 -- 标签缺失或引用不存在的名字（含 detail 悬空）即报错。
 module Driver.Oracle.Render (labelProblems, renderDiagram) where
 

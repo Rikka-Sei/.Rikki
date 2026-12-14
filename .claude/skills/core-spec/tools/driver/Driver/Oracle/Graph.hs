@@ -13,7 +13,8 @@ module Driver.Oracle.Graph
   ) where
 
 import qualified Oracle as O
-import Data.List (foldl', intercalate)
+import Data.List (intercalate)
+import qualified Data.List as List (foldl')
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 
@@ -62,14 +63,13 @@ data Acc = Acc
   , aViolations :: [String]  -- 逆序累积；BFS 顺序 → 首个即最短
   , aSeen :: Set.Set String
   , aTruncated :: Bool
-  , aCompletionOk :: Bool
   }
 
 explore :: Exploration
 explore = finish (loop acc0)
   where
     acc0 = Acc (Set.singleton seedModel) [(0, seedModel)] []
-             (Map.singleton seedModel Nothing) 0 [] Set.empty False False
+             (Map.singleton seedModel Nothing) 0 [] Set.empty False
 
     loop a = case aQueue a of
       [] -> a
@@ -79,15 +79,15 @@ explore = finish (loop acc0)
             let rs = [ (o, O.step m o) | o <- O.samples ]
                 a1 = a { aQueue = rest
                        , aCells = aCells a + length rs
-                       , aCompletionOk = aCompletionOk a || O.completion m /= O.Unfinished
                        }
-                a2 = foldl' (addNeighbour d m) a1 rs
+                a2 = List.foldl' (addNeighbour d m) a1 rs
             in loop (markViolations a2 d m rs)
 
+    -- 仍检查边界构型的全部样本；只保留两个端点都纳入前缀、且未超深度的迁移。
     addNeighbour d m a (o, Right (m2, effs))
-      | d + 1 > boundDepth = a { aTruncated = True, aEdges = edge : aEdges a }
+      | d >= boundDepth = a { aTruncated = True }
       | Set.member m2 (aVisited a) = a { aEdges = edge : aEdges a }
-      | Set.size (aVisited a) >= boundModels = a { aTruncated = True, aEdges = edge : aEdges a }
+      | Set.size (aVisited a) >= boundModels = a { aTruncated = True }
       | otherwise =
           a { aVisited = Set.insert m2 (aVisited a)
             , aQueue = aQueue a ++ [(d + 1, m2)]
@@ -108,7 +108,7 @@ explore = finish (loop acc0)
     showPath events = " path=[" ++ intercalate "," events ++ "]"
 
     markViolations a d m rs =
-      let a1 = foldl' reportInvariant a (filter (not . snd) (O.invariants m))
+      let a1 = List.foldl' reportInvariant a (filter (not . snd) (O.invariants m))
           a2
             | O.completion m == O.Unfinished && null rightsOf =
                 report "deadend"
@@ -123,7 +123,7 @@ explore = finish (loop acc0)
                     ++ " model=" ++ show m)
                   a2
             | otherwise = a2
-      in foldl' checkObligation a3 obligations
+      in List.foldl' checkObligation a3 obligations
       where
         rightsOf = [ () | (_, Right _) <- rs ]
         obligations = [ (n, app, meas) | O.Obligation n app meas <- O.progress ]
@@ -135,7 +135,7 @@ explore = finish (loop acc0)
             acc
 
         checkObligation acc (n, app, meas) =
-          foldl' (oneObligation n app meas) acc
+          List.foldl' (oneObligation n app meas) acc
             [ (o, m2) | (o, Right (m2, _)) <- rs ]
 
         oneObligation n app meas acc (o, m2)
@@ -158,7 +158,8 @@ explore = finish (loop acc0)
       , exCells = aCells a
       , exTruncated = aTruncated a
       , exViolations = reverse (aViolations a)
-      , exCompletionReachable = aCompletionOk a
+      , exCompletionReachable = O.completion seedModel == O.Terminal
+          || any (\(_, _, target, _) -> O.completion target /= O.Unfinished) (aEdges a)
       , exFairness = [ show tag | O.AssumedFair tag <- O.progress ]
       }
 
@@ -186,9 +187,8 @@ graphReport =
             ++ " depthLimit=" ++ show boundDepth
             ++ " modelLimit=" ++ show boundModels
             ++ " truncated=" ++ yesno (exTruncated e)
-        , "NOTE 只覆盖声明前缀（样本前缀）：transitions 只计被 step 接受的样本边（不是全部样本格），"
-            ++ "非无限状态/全图证明；初始构型本身就是 Checkpoint 时零步即满足“可达完成”，"
-            ++ "不构成对终点的覆盖证明"
+        , "NOTE 只覆盖声明的样本前缀。transitions 计前缀内的合法迁移，cells 计已检查的输入样本格。"
+            ++ "初始构型是 Checkpoint 时，需通过至少一步前缀内合法迁移取得完成证据。"
         ]
       fairnessLines = [ "ASSUMEDFAIR " ++ t | t <- fairness ]
       -- 无条件输出固定格式 `WITNESS DEFERRED <n>`
@@ -197,10 +197,13 @@ graphReport =
       fails =
         boundProblems
           ++ exViolations e
+          ++ [ "FAIL invariants-missing 样本前缀内没有任何不变式"
+             | all (null . O.invariants) (exModels e)
+             ]
           ++ [ "FAIL assumedfair-missing 无 AssumedFair 声明（bounded = False）"
              | not fairOk
              ]
-          ++ [ "FAIL completion-unreachable 可达集内无 Terminal/Checkpoint 构型"
+          ++ [ "FAIL completion-unreachable 样本前缀内无终态或经合法迁移到达的检查点"
              | not completionOk
              ]
       code

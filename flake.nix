@@ -1,32 +1,22 @@
 {
   description = "Development environment for repository skill tools";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+  inputs.nixpkgs.url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst";
 
-  outputs = { nixpkgs, ... }:
-    let
-      systems = [
-        "aarch64-darwin"
-        "x86_64-darwin"
-        "aarch64-linux"
-        "x86_64-linux"
-      ];
-    in
+  outputs =
+    { nixpkgs, ... }:
     {
-      devShells = nixpkgs.lib.genAttrs systems (system:
-        let
-          pkgs = import nixpkgs { inherit system; };
-        in
-        {
-          default = pkgs.mkShell {
-            packages = [
-              pkgs.python3
-              pkgs.git
-              pkgs.ghc
-            ];
+      devShells = builtins.mapAttrs (system: pkgs: {
+        default = pkgs.mkShell {
+          packages = [
+            pkgs.python3
+            pkgs.git
+            pkgs.ghc
+          ];
+          PYTHONDONTWRITEBYTECODE = "1";
+        };
+      }) nixpkgs.legacyPackages;
 
-            PYTHONDONTWRITEBYTECODE = "1";
-          };
-        });
+      formatter = builtins.mapAttrs (system: pkgs: pkgs.nixfmt-tree) nixpkgs.legacyPackages;
     };
 }
